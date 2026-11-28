@@ -21,8 +21,6 @@
   $: subtitle = isSearching
     ? `${plural($notes.length, NOUNS.note)} مطابقة`
     : plural($notes.length, NOUNS.note);
-  /** The one-line bar under the list: the last five notes of this view. */
-  let recentOpen = false;
 
   function groupNotes(list: (NoteSummary | SearchHit)[]) {
     const groups: { label: string; items: (NoteSummary | SearchHit)[] }[] = [];
@@ -55,7 +53,6 @@
 
   async function deleteForever(note: NoteSummary, event: MouseEvent) {
     event.stopPropagation();
-    if (!confirm("حذف الملاحظة نهائياً؟")) return;
     try {
       await api.purgeNote(note.id);
       await store.removeNoteFromUi(note.id);
@@ -118,7 +115,6 @@
 
   async function emptyTrash() {
     if ($notes.length === 0) return;
-    if (!confirm(`حذف ${plural($notes.length, NOUNS.note)} نهائياً؟ لا يمكن التراجع.`)) return;
     try {
       const removed = await api.emptyTrash();
       await store.refreshAll();
@@ -156,6 +152,20 @@
       </button>
     </div>
 
+    {#if $notes.length > 0}
+      <!-- The newest notes, one small line right under the heading. -->
+      <div class="recent-line" aria-label="آخر الملاحظات">
+        {#each $notes.slice(0, 3) as latest (latest.id)}
+          <button
+            class="recent-chip"
+            title={latest.title || "بدون عنوان"}
+            on:click={() => void store.openNote(latest.id)}
+          >
+            {latest.title || "بدون عنوان"}
+          </button>
+        {/each}
+      </div>
+    {/if}
   </header>
 
   <div class="scroll items">
@@ -242,34 +252,6 @@
     {/each}
   </div>
 
-  <!-- One thin bar under the list: click it for the last five notes in a line. -->
-  <div class="recent" class:open={recentOpen}>
-    {#if recentOpen}
-      <div class="recent-line">
-        {#each $notes.slice(0, 5) as note (note.id)}
-          <button
-            class="recent-chip"
-            title={note.title || "بدون عنوان"}
-            on:click={() => void store.openNote(note.id)}
-          >
-            {note.title || "بدون عنوان"}
-          </button>
-        {:else}
-          <span class="recent-empty">لا يوجد شيء بعد</span>
-        {/each}
-      </div>
-    {/if}
-    <button
-      class="recent-toggle"
-      aria-expanded={recentOpen}
-      title={$view === "trash" ? "آخر ٥ محذوفة" : "آخر ٥ ملاحظات"}
-      on:click={() => (recentOpen = !recentOpen)}
-    >
-      <span>{$view === "trash" ? "آخر ٥ محذوفة" : "آخر ٥ ملاحظات"}</span>
-      <span class="chev">{recentOpen ? "▾" : "▴"}</span>
-    </button>
-  </div>
-
   {#if menu}
     <div
       class="ctx-layer"
@@ -349,26 +331,13 @@
     padding: 5px 9px;
   }
 
-  /* One-line bar under the notes: the five most recent ones when opened. */
-  .recent {
-    border-top: 1px solid var(--border);
-    padding: 4px 8px 5px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
+  /* The three newest notes, one small line under the heading. */
   .recent-line {
     display: flex;
     align-items: center;
     gap: 6px;
-    overflow-x: auto;
+    overflow: hidden;
     white-space: nowrap;
-    scrollbar-width: none;
-  }
-
-  .recent-line::-webkit-scrollbar {
-    display: none;
   }
 
   .recent-chip {
@@ -392,34 +361,6 @@
     border-color: var(--border-strong);
   }
 
-  .recent-empty {
-    color: var(--text-faint);
-    font-size: 0.72em;
-  }
-
-  .recent-toggle {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    width: 100%;
-    padding: 4px 6px;
-    border: 0;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--text-faint);
-    font-family: inherit;
-    font-size: 0.72em;
-    cursor: pointer;
-  }
-
-  .recent-toggle:hover {
-    background: var(--bg-hover);
-    color: var(--text-muted);
-  }
-
-  .recent-toggle .chev {
-    margin-inline-start: auto;
-  }
 
   .items {
     flex: 1;
@@ -433,6 +374,9 @@
   }
 
   .note-item {
+    /* Off-screen rows skip layout and paint, so a long list still opens fast. */
+    content-visibility: auto;
+    contain-intrinsic-size: auto 86px;
     background: var(--bg-elevated);
     border: 1px solid transparent;
     border-inline-start: 3px solid transparent;

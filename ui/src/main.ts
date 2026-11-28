@@ -7,17 +7,23 @@ import "@fontsource/ibm-plex-sans-arabic/600.css";
 import "@fontsource/ibm-plex-sans-arabic/700.css";
 import "./app.css";
 import App from "./App.svelte";
-import { installBrowserBackend } from "./lib/browserBackend";
-
-// Outside the Tauri webview (a plain browser) the UI talks to the preview
-// backend instead of the Rust one. No-op in the real app.
-installBrowserBackend();
 
 const target = document.getElementById("app");
 if (!target) {
   throw new Error("عنصر #app غير موجود");
 }
 
-const app = mount(App, { target });
+/**
+ * Outside the Tauri webview (a plain browser) the UI talks to a preview backend
+ * instead of the Rust one. It is imported only there: in the installed app the
+ * module would otherwise be parsed on every start for nothing.
+ */
+async function start() {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    const { installBrowserBackend } = await import("./lib/browserBackend");
+    installBrowserBackend();
+  }
+  mount(App, { target });
+}
 
-export default app;
+void start();

@@ -68,7 +68,6 @@
   }
 
   async function removeFolder(folder: FolderNode) {
-    if (!confirm(`حذف مجلد «${folder.name}»؟ ستبقى ملاحظاته في «كل الملاحظات».`)) return;
     try {
       await api.deleteFolder(folder.id);
       if ($activeFolder === folder.id) store.activeFolder.set(null);

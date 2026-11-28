@@ -1657,6 +1657,18 @@ pub fn set_html_preview(state: State<'_, AppState>, html: String) -> Result<(), 
     Ok(())
 }
 
+/// Reports how long the window took to become usable, so the log shows whether
+/// a slow start comes from the database or from the frontend.
+#[tauri::command]
+pub fn ui_ready(stage: String) -> u64 {
+    let ms = crate::PROCESS_START
+        .get()
+        .map(|start| start.elapsed().as_millis() as u64)
+        .unwrap_or(0);
+    tracing::info!(stage = %stage, ms = ms, "ui ready");
+    ms
+}
+
 #[tauri::command]
 pub fn save_attachment(
     state: State<'_, AppState>,

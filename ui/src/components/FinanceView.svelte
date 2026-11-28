@@ -123,7 +123,6 @@
   }
 
   async function removeTransaction(item: TransactionItem) {
-    if (!confirm("حذف هذه المعاملة؟")) return;
     try {
       await api.deleteTransaction(item.id);
       await load();

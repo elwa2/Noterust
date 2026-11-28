@@ -243,6 +243,7 @@
     window.addEventListener("resize", syncNarrowLayout);
     themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
     themeMedia.addEventListener("change", applyTheme);
+    void api.uiReady("window").catch(() => undefined);
     void bootstrap();
 
     const unlisteners = [
@@ -327,13 +328,9 @@
   }
 
   async function bootstrap() {
-    await store.loadSettings();
-    applyTheme();
-
-    const stickyAtExit = store.takeCompactFlag();
-    // Anything narrower than the normal minimum can only come from a session
-    // that ended as a sticky note, so the window is put back to normal size.
-    if (stickyAtExit || window.innerWidth < 880) await leaveStickyWindow();
+    // The settings only shape how the next paint looks, so the note data starts
+    // loading in the same tick instead of waiting for them.
+    const settingsReady = store.loadSettings().then(applyTheme);
 
     const session = store.loadSession();
     if (session) {
@@ -342,24 +339,31 @@
       store.restoreView(session.view);
     }
 
-    // The notes list loads while the session tabs are restored, so neither
-    // waits for the other before the window can be used.
+    // The notes list loads while the session tabs are restored and while the
+    // window is put back in place, so nothing waits for anything else.
     const listReady = store.refreshAll();
 
+    const stickyAtExit = store.takeCompactFlag();
+    // Anything narrower than the normal minimum can only come from a session
+    // that ended as a sticky note, so the window is put back to normal size.
+    if (stickyAtExit || window.innerWidth < 880) void leaveStickyWindow();
+
     if (session?.tabs?.length) {
-      for (const id of session.tabs) {
-        await store.openNote(id, true);
-      }
+      // Every tab is restored in one batch: waiting for each note in turn added
+      // a full round trip per tab to every start.
+      await Promise.all(session.tabs.map((id) => store.openNote(id, true)));
       if (session.activeTab !== null && session.tabs.includes(session.activeTab)) {
         activeTab.set(session.activeTab);
-        const note = await api.getNote(session.activeTab).catch(() => null);
-        store.updateWindowTitle(note);
+        // The note is already in the tab list, so it does not need a second read.
+        store.updateWindowTitle($tabs.find((item) => item.id === session.activeTab) ?? null);
         // The list may have saved its own snapshot after the tabs arrived.
         store.saveSession();
       }
     }
 
     await listReady;
+    void api.uiReady("notes").catch(() => undefined);
+    void settingsReady.catch(() => undefined);
     await openPendingFiles();
     void appWindow
       .isMaximized()
@@ -533,7 +537,6 @@
   async function removeActiveNote() {
     const note = $activeNote;
     if (!note) return;
-    if (!confirm("نقل الملاحظة إلى سلة المحذوفات؟")) return;
     try {
       await api.deleteNote(note.id);
       await store.removeNoteFromUi(note.id);
@@ -939,7 +942,9 @@
     grid-template-columns: var(--sidebar-w) 6px 0 0 1fr;
   }
 
-  .app.list-hidden :global(.editor-pane) {
+  /* Only the note editor is a direct child of the grid: a nested pane with the
+     same class (the HTML lab) must keep its own column. */
+  .app.list-hidden > :global(.editor-pane) {
     grid-column: 5;
   }
 

@@ -27,7 +27,6 @@
   });
 
   async function restore(version: NoteVersion) {
-    if (!confirm("استرجاع هذه النسخة؟ سيُحفظ النص الحالي كنسخة أولاً.")) return;
     try {
       const note = await api.restoreVersion(version.id);
       store.toast("تم استرجاع النسخة");

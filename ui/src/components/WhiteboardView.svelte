@@ -976,7 +976,6 @@
   }
 
   function clearBoard() {
-    if (!confirm("مسح كل ما في السبورة؟")) return;
     snapshot();
     shapes = [];
     selection = new Set();

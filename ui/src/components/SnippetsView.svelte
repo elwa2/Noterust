@@ -138,7 +138,6 @@
   }
 
   async function remove(item: Snippet) {
-    if (!confirm(`حذف «${item.title || "بدون عنوان"}»؟`)) return;
     try {
       await api.deleteSnippet(item.id);
       if (active?.id === item.id) clearSelection();

@@ -167,7 +167,6 @@
   }
 
   function clearCode() {
-    if (!confirm("مسح الكود الحالي؟")) return;
     code = "";
     preview = "";
     previewUrl = "";
@@ -212,7 +211,7 @@
   </div>
 
   <div class="workspace">
-    <div class="pane editor-pane">
+    <div class="pane code-pane">
       <div class="pane-head">
         <span>الكود</span>
         <span class="muted tiny">Ctrl+Enter للتشغيل</span>

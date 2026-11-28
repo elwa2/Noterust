@@ -107,7 +107,6 @@
   }
 
   async function remove(task: TaskItem) {
-    if (!confirm(`حذف مهمة «${task.title}»؟`)) return;
     try {
       await api.deleteTask(task.id);
       await load();

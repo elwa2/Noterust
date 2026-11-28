@@ -24,6 +24,9 @@ use commands::AppState;
 use db_worker::DbHandle;
 use paths::Paths;
 
+/// When the process started, so the UI can report a real cold-start time.
+pub static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 /// Files passed on the command line (e.g. "Open with"), ignoring flags.
 fn file_args() -> Vec<String> {
     std::env::args()
@@ -86,8 +89,34 @@ fn spawn_daily_backup(paths: &Paths) {
     }
 }
 
+/// Expired trash is removed on its own thread and connection: a big trash must
+/// never sit between the user and the window.
+fn spawn_trash_purge(paths: &Paths) {
+    let db_path = paths.db_path.clone();
+    let spawned = std::thread::Builder::new()
+        .name("trash-purge".to_string())
+        .spawn(move || {
+            let Ok(db) = noterust_db::Db::open(&db_path) else {
+                tracing::warn!("trash purge skipped: the database could not be opened");
+                return;
+            };
+            let retention =
+                noterust_db::settings::get_i64(db.conn(), "trash_retention_days", 30).unwrap_or(30);
+            match noterust_db::notes::purge_expired(db.conn(), retention) {
+                Ok(removed) if removed > 0 => {
+                    tracing::info!(removed = removed as u64, "purged expired notes from the trash")
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!("trash purge failed: {err}"),
+            }
+        });
+    if let Err(err) = spawned {
+        tracing::warn!("trash purge thread failed: {err}");
+    }
+}
+
 fn main() {
-    let started = std::time::Instant::now();
+    let started = *PROCESS_START.get_or_init(std::time::Instant::now);
     let paths = Paths::resolve();
     if let Err(err) = paths.ensure() {
         fatal(
@@ -121,21 +150,12 @@ fn main() {
         }
     };
 
-    // The trash purge is a couple of indexed deletes, so it stays on the way
-    // in and the counts are right from the first paint.
-    let retention =
-        noterust_db::settings::get_i64(db.conn(), "trash_retention_days", 30).unwrap_or(30);
-    if let Ok(removed) = noterust_db::notes::purge_expired(db.conn(), retention) {
-        if removed > 0 {
-            tracing::info!("purged {removed} expired notes from the trash");
-        }
-    }
-
     let handle = DbHandle::spawn(db);
     tracing::info!(ms = started.elapsed().as_millis() as u64, "database ready");
     // The daily copy of the database grows with the notes, so it makes its own
     // connection on its own thread instead of holding the window back.
     spawn_daily_backup(&paths);
+    spawn_trash_purge(&paths);
     let pending: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(file_args()));
     let pending_for_plugin = pending.clone();
     let paths_for_state = paths.clone();
@@ -326,6 +346,7 @@ fn main() {
             commands::delete_attachment,
             commands::restore_attachment,
             commands::refresh_daily_backup,
+            commands::ui_ready,
         ])
         .build(tauri::generate_context!());
 

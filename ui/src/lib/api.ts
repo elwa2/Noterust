@@ -183,6 +183,8 @@ export const api = {
   setWindowTitle: (title: string) => call<void>("set_window_title", { title }),
   setAlwaysOnTop: (value: boolean) => call<void>("set_always_on_top", { value }),
   setCompactMode: (value: boolean) => call<void>("set_compact_mode", { value }),
+  /** Logs how long the cold start took, from the process start. */
+  uiReady: (stage: string) => call<number>("ui_ready", { stage }),
   saveBoard: (data: string) => call<void>("save_board", { data }),
   loadBoard: () => call<string | null>("load_board"),
   saveHtmlLab: (data: string) => call<void>("save_html_lab", { data }),

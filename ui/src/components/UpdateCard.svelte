@@ -14,7 +14,8 @@
 
   onMount(() => {
     let cancelled = false;
-    void (async () => {
+
+    async function run() {
       try {
         const found = await check();
         if (!found || cancelled) return;
@@ -39,9 +40,14 @@
         failed = true;
         console.warn("فشل التحقق من التحديثات", err);
       }
-    })();
+    }
+
+    // The release feed is checked once the window has settled: opening the app
+    // must never wait on the network.
+    const timer = setTimeout(() => void run(), 6000);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   });
 

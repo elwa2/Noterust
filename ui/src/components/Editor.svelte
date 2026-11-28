@@ -83,8 +83,6 @@
   let readerEl: HTMLElement | null = null;
   /** Image the user picked in the preview; the Delete key removes it. */
   let selectedImage: number | null = null;
-  /** Image waiting for the delete confirmation. */
-  let pendingDelete: number | null = null;
   /** Eyedropper sampling the colours of one preview image, or null. */
   let picker: ColorPicker | null = null;
 
@@ -393,7 +391,6 @@
   async function deleteNote() {
     const current = note;
     if (!current) return;
-    if (!confirm("نقل الملاحظة إلى سلة المحذوفات؟")) return;
     try {
       await api.deleteNote(current.id);
       await store.removeNoteFromUi(current.id);
@@ -431,7 +428,6 @@
   async function purgeForever() {
     const current = note;
     if (!current) return;
-    if (!confirm("حذف الملاحظة نهائياً؟ لا يمكن التراجع.")) return;
     try {
       await api.purgeNote(current.id);
       await store.removeNoteFromUi(current.id);
@@ -1181,26 +1177,23 @@
     current.figure.classList.remove("is-picking");
   }
 
-  /** Delete removes the selected image, after the same confirmation. */
+  /** Delete removes the image that was clicked, without asking first. */
   function onReaderKeydown(event: KeyboardEvent) {
     if (event.key !== "Delete" || selectedImage === null) return;
-    if (pendingDelete !== null) return;
     event.preventDefault();
     event.stopPropagation();
     askDeleteImage(selectedImage);
   }
 
-  /** Asks before removing an image, so a stray click never loses one. */
+  /** Removes an image straight away; the toast that follows carries the undo. */
   function askDeleteImage(index: number) {
     if (trashed || lockedView) return;
-    pendingDelete = index;
+    void confirmDeleteImage(index);
   }
 
   /** Removes the image from the note text and its file, then offers an undo. */
-  async function confirmDeleteImage() {
-    const index = pendingDelete;
-    pendingDelete = null;
-    if (index === null || index < 0) return;
+  async function confirmDeleteImage(index: number) {
+    if (index < 0) return;
     const result = removeImageAt(content, index);
     const removed = result.removed;
     if (!removed) return;
@@ -1812,17 +1805,6 @@
     <svelte:fragment slot="footer">
       <button class="btn primary" on:click={goToLine}>انتقال</button>
       <button class="btn ghost" on:click={() => (gotoOpen = false)}>إلغاء</button>
-    </svelte:fragment>
-  </Modal>
-{/if}
-
-{#if pendingDelete !== null}
-  <Modal narrow title="حذف الصورة" on:close={() => (pendingDelete = null)}>
-    <p class="confirm-text">هل تريد حذف هذه الصورة؟</p>
-    <p class="confirm-hint">يمكن التراجع عن الحذف من الإشعار الذي يظهر أسفل الشاشة.</p>
-    <svelte:fragment slot="footer">
-      <button class="btn danger-solid" on:click={confirmDeleteImage}>حذف</button>
-      <button class="btn ghost" on:click={() => (pendingDelete = null)}>إلغاء</button>
     </svelte:fragment>
   </Modal>
 {/if}
