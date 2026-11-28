@@ -6,7 +6,6 @@
 //! message instead of an obscure panic), then the data directories and the
 //! database are prepared, and only then is the window created.
 
-mod ai;
 mod base64;
 mod commands;
 mod db_worker;
@@ -62,7 +61,33 @@ fn fatal(title: &str, message: &str) {
         .show();
 }
 
+/// Copies the database once a day, on its own connection, so the copy can
+/// never delay the window or block the UI's database thread.
+fn spawn_daily_backup(paths: &Paths) {
+    let db_path = paths.db_path.clone();
+    let backup_dir = paths.backup_dir.clone();
+    let spawned = std::thread::Builder::new()
+        .name("daily-backup".to_string())
+        .spawn(move || {
+            let Ok(db) = noterust_db::Db::open(&db_path) else {
+                tracing::warn!("daily backup skipped: the database could not be opened");
+                return;
+            };
+            let keep =
+                noterust_db::settings::get_i64(db.conn(), "backup_retention", 14).unwrap_or(14);
+            match noterust_db::backup::auto_daily(db.conn(), &backup_dir, keep) {
+                Ok(Some(path)) => tracing::info!(path = %path.display(), "daily backup created"),
+                Ok(None) => {}
+                Err(err) => tracing::warn!("daily backup failed: {err}"),
+            }
+        });
+    if let Err(err) = spawned {
+        tracing::warn!("daily backup thread failed: {err}");
+    }
+}
+
 fn main() {
+    let started = std::time::Instant::now();
     let paths = Paths::resolve();
     if let Err(err) = paths.ensure() {
         fatal(
@@ -96,7 +121,8 @@ fn main() {
         }
     };
 
-    // Housekeeping that must never block startup for long.
+    // The trash purge is a couple of indexed deletes, so it stays on the way
+    // in and the counts are right from the first paint.
     let retention =
         noterust_db::settings::get_i64(db.conn(), "trash_retention_days", 30).unwrap_or(30);
     if let Ok(removed) = noterust_db::notes::purge_expired(db.conn(), retention) {
@@ -104,15 +130,12 @@ fn main() {
             tracing::info!("purged {removed} expired notes from the trash");
         }
     }
-    let backup_retention =
-        noterust_db::settings::get_i64(db.conn(), "backup_retention", 14).unwrap_or(14);
-    match noterust_db::backup::auto_daily(db.conn(), &paths.backup_dir, backup_retention) {
-        Ok(Some(path)) => tracing::info!(path = %path.display(), "daily backup created"),
-        Ok(None) => {}
-        Err(err) => tracing::warn!("daily backup failed: {err}"),
-    }
 
     let handle = DbHandle::spawn(db);
+    tracing::info!(ms = started.elapsed().as_millis() as u64, "database ready");
+    // The daily copy of the database grows with the notes, so it makes its own
+    // connection on its own thread instead of holding the window back.
+    spawn_daily_backup(&paths);
     let pending: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(file_args()));
     let pending_for_plugin = pending.clone();
     let paths_for_state = paths.clone();
@@ -169,6 +192,7 @@ fn main() {
             },
         ))
         .setup(move |app| {
+            tracing::info!(ms = started.elapsed().as_millis() as u64, "window created");
             let state = AppState {
                 db: handle.clone(),
                 paths: paths_for_state.clone(),
@@ -180,18 +204,19 @@ fn main() {
             };
             app.manage(state);
 
-            // Make the app visible in Explorer's "Open with" picker and in
-            // Settings → Default apps. This also runs for the portable build,
-            // otherwise a portable copy can never be chosen as the .txt editor.
+            // Registering in the "Open with" list writes a few registry keys;
+            // it touches nothing in the window, so it runs off the main thread.
             #[cfg(windows)]
-            match std::env::current_exe() {
-                Ok(exe) => {
-                    if let Err(err) = crate::registry::ensure_open_with(&exe) {
-                        tracing::error!("shell registration failed: {err}");
+            let _ = std::thread::Builder::new()
+                .name("shell-registration".to_string())
+                .spawn(|| match std::env::current_exe() {
+                    Ok(exe) => {
+                        if let Err(err) = crate::registry::ensure_open_with(&exe) {
+                            tracing::error!("shell registration failed: {err}");
+                        }
                     }
-                }
-                Err(err) => tracing::error!("current_exe failed: {err}"),
-            }
+                    Err(err) => tracing::error!("current_exe failed: {err}"),
+                });
 
             // Frameless window: the UI draws its own title bar.
             match app.get_webview_window("main") {
@@ -300,11 +325,6 @@ fn main() {
             commands::delete_attachment,
             commands::restore_attachment,
             commands::refresh_daily_backup,
-            ai::ai_connections,
-            ai::ai_save_connection,
-            ai::ai_delete_connection,
-            ai::ai_test_connection,
-            ai::ai_chat,
         ])
         .build(tauri::generate_context!());
 

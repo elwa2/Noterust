@@ -18,7 +18,7 @@
   } from "./lib/store";
   import { sendEditorCommand } from "./lib/bus";
   import { sidebarPrefs, setSidebarCollapsed } from "./lib/sidebarPrefs";
-  import { getCurrentWindow } from "@tauri-apps/api/window";
+  import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import Sidebar from "./components/Sidebar.svelte";
   import NoteList from "./components/NoteList.svelte";
@@ -27,7 +27,6 @@
   import FinanceView from "./components/FinanceView.svelte";
   import SnippetsView from "./components/SnippetsView.svelte";
   import WhiteboardView from "./components/WhiteboardView.svelte";
-  import AiView from "./components/AiView.svelte";
   import HtmlView from "./components/HtmlView.svelte";
   import SettingsView from "./components/SettingsView.svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
@@ -102,6 +101,73 @@
     setSidebarCollapsed(!$sidebarPrefs.collapsed);
   }
 
+  // ---- Narrow windows belong to the open note -------------------------------
+  /** Under this width the sidebar folds to its rail and the notes list steps
+      aside, so the note keeps the room. Widening the window brings the user's
+      own layout back. */
+  const NARROW_WIDTH = 980;
+  /** Marks a fold we made ourselves, so a wide restart can undo it. */
+  const NARROW_FOLD_KEY = "noterust.narrowFold";
+  let narrow: boolean | null = null;
+  let foldedSidebar = false;
+  let foldedList = false;
+
+  function syncNarrowLayout() {
+    const next = window.innerWidth < NARROW_WIDTH;
+    if (next === narrow) return;
+    narrow = next;
+    if (next) {
+      if (!$sidebarPrefs.collapsed) {
+        foldedSidebar = true;
+        setSidebarCollapsed(true);
+      }
+      if (!$listHidden) {
+        foldedList = true;
+        store.setListHidden(true);
+      }
+      markNarrowFold(foldedSidebar || foldedList);
+      return;
+    }
+    if (foldedSidebar) {
+      setSidebarCollapsed(false);
+      foldedSidebar = false;
+    }
+    if (foldedList) {
+      store.setListHidden(false);
+      foldedList = false;
+    }
+    markNarrowFold(false);
+  }
+
+  function markNarrowFold(folded: boolean) {
+    try {
+      if (folded) localStorage.setItem(NARROW_FOLD_KEY, "1");
+      else localStorage.removeItem(NARROW_FOLD_KEY);
+    } catch {
+      /* storage is optional */
+    }
+  }
+
+  /** A fold left behind by an earlier narrow session is still ours: a wide
+      start undoes it, a narrow one keeps it so widening can undo it later. */
+  function adoptLeftoverFold() {
+    let leftover = false;
+    try {
+      leftover = localStorage.getItem(NARROW_FOLD_KEY) === "1";
+    } catch {
+      return;
+    }
+    if (!leftover) return;
+    if (window.innerWidth < NARROW_WIDTH) {
+      foldedSidebar = true;
+      foldedList = true;
+      return;
+    }
+    markNarrowFold(false);
+    setSidebarCollapsed(false);
+    store.setListHidden(false);
+  }
+
   // ---- Frameless window: the app draws its own title bar ----
   const appWindow = getCurrentWindow();
   let maximized = false;
@@ -130,6 +196,25 @@
     void appWindow.close().catch(() => undefined);
   }
 
+  /** The last session ended as a sticky note, so the window-state plugin
+      restores that small box; put the window back to a normal size first. */
+  async function leaveStickyWindow() {
+    try {
+      await api.setCompactMode(false);
+    } catch {
+      /* nothing to restore, the window still has to be resized */
+    }
+    try {
+      const width = Math.max(900, Math.min(1280, Math.round(window.screen.availWidth * 0.9)));
+      const height = Math.max(560, Math.min(820, Math.round(window.screen.availHeight * 0.86)));
+      await appWindow.setSize(new LogicalSize(width, height));
+      await appWindow.center();
+      maximized = await appWindow.isMaximized();
+    } catch {
+      /* ignore unavailable window control */
+    }
+  }
+
   function startWindowResize(direction: "North" | "South" | "East" | "West" | "NorthEast" | "NorthWest" | "SouthEast" | "SouthWest") {
     void appWindow.startResizeDragging(direction).catch(() => undefined);
   }
@@ -153,6 +238,9 @@
 
   onMount(() => {
     loadUi();
+    adoptLeftoverFold();
+    syncNarrowLayout();
+    window.addEventListener("resize", syncNarrowLayout);
     themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
     themeMedia.addEventListener("change", applyTheme);
     void bootstrap();
@@ -213,6 +301,7 @@
 
     return () => {
       window.removeEventListener("keydown", onKeydown);
+      window.removeEventListener("resize", syncNarrowLayout);
       window.removeEventListener("noterust:calc", openCalc);
       window.removeEventListener("noterust:money", openMoney);
       window.removeEventListener("contextmenu", onContextMenu);
@@ -241,14 +330,21 @@
     await store.loadSettings();
     applyTheme();
 
+    const stickyAtExit = store.takeCompactFlag();
+    // Anything narrower than the normal minimum can only come from a session
+    // that ended as a sticky note, so the window is put back to normal size.
+    if (stickyAtExit || window.innerWidth < 880) await leaveStickyWindow();
+
     const session = store.loadSession();
     if (session) {
       sortBy.set(session.sortBy ?? "updated");
       activeFolder.set(session.folderId ?? null);
-      view.set(session.view ?? "notes");
+      store.restoreView(session.view);
     }
 
-    await store.refreshAll();
+    // The notes list loads while the session tabs are restored, so neither
+    // waits for the other before the window can be used.
+    const listReady = store.refreshAll();
 
     if (session?.tabs?.length) {
       for (const id of session.tabs) {
@@ -258,11 +354,13 @@
         activeTab.set(session.activeTab);
         const note = await api.getNote(session.activeTab).catch(() => null);
         store.updateWindowTitle(note);
+        // The list may have saved its own snapshot after the tabs arrived.
+        store.saveSession();
       }
     }
 
+    await listReady;
     await openPendingFiles();
-    void api.refreshDailyBackup().catch(() => undefined);
     void appWindow
       .isMaximized()
       .then((value) => (maximized = value))
@@ -320,10 +418,10 @@
       toggleSidebar();
       return;
     }
-    if (ctrl && ["1", "2", "3", "4", "5", "6", "7"].includes(event.key) && !event.shiftKey) {
+    if (ctrl && ["1", "2", "3", "4", "5", "6"].includes(event.key) && !event.shiftKey) {
       event.preventDefault();
       void store.setView(
-        (["notes", "tasks", "finance", "snippets", "board", "ai", "html"] as const)[
+        (["notes", "tasks", "finance", "snippets", "board", "html"] as const)[
           Number(event.key) - 1
         ],
       );
@@ -660,13 +758,22 @@
     <div class="compact-wrap">
       <div role="presentation" class="compact-bar" on:pointerdown={startWindowDrag}>
         <span>وضع الملاحظة البسيطة</span>
-        <button
-          title="رجوع للنافذة الكاملة (Esc)"
-          on:pointerdown|stopPropagation
-          on:click={() => void store.setCompact(false)}
-        >
-          ⤢ رجوع
-        </button>
+        <div class="compact-actions" on:pointerdown|stopPropagation>
+          <button title="رجوع للنافذة الكاملة (Esc)" on:click={() => void store.setCompact(false)}>
+            ⤢ رجوع
+          </button>
+          <button
+            class="compact-icon"
+            title={maximized ? "استعادة" : "تكبير"}
+            aria-label={maximized ? "استعادة" : "تكبير"}
+            on:click={() => void toggleMaximize()}
+          >
+            <Icon name={maximized ? "restore" : "maximize"} size={12} />
+          </button>
+          <button class="compact-icon close" title="إغلاق" aria-label="إغلاق" on:click={closeWindow}>
+            <Icon name="close" size={12} />
+          </button>
+        </div>
       </div>
       <Editor />
     </div>
@@ -702,8 +809,6 @@
     <SnippetsView />
   {:else if $view === "board"}
     <WhiteboardView />
-  {:else if $view === "ai"}
-    <AiView />
   {:else if $view === "html"}
     <HtmlView />
   {:else if $view === "settings"}
@@ -999,22 +1104,44 @@
     justify-content: space-between;
     gap: 8px;
     padding: 3px 10px;
-    background: var(--panel);
+    background: var(--bg-elevated);
     border-bottom: 1px solid var(--border);
-    color: var(--text-dim);
+    color: var(--text-muted);
     font-size: 0.74em;
     flex: 0 0 auto;
+  }
+
+  .compact-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
   }
 
   .compact-bar button {
     background: transparent;
     border: 1px solid var(--border);
-    color: var(--text-dim);
+    color: var(--text-muted);
     border-radius: 999px;
     padding: 1px 10px;
     font-family: inherit;
     font-size: 1em;
     cursor: pointer;
+  }
+
+  /* Restore/maximize and close sit beside the pill, at the same size. */
+  .compact-bar button.compact-icon {
+    width: 22px;
+    height: 20px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+    border-radius: 6px;
+  }
+
+  .compact-bar button.compact-icon.close:hover {
+    background: #e81123;
+    border-color: #e81123;
+    color: #ffffff;
   }
 
   .compact-bar button:hover {

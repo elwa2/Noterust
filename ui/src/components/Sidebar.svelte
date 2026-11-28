@@ -172,12 +172,6 @@
           <span class="label">السبورة</span>
         </button>
       {/if}
-      {#if visible("ai")}
-        <button class="item" title="الذكاء الاصطناعي" class:active={$view === "ai"} on:click={() => store.setView("ai")}>
-          <span class="icon"><Icon name="sparkle" /></span>
-          <span class="label">الذكاء الاصطناعي</span>
-        </button>
-      {/if}
       {#if visible("html")}
         <button class="item" title="معمل HTML" class:active={$view === "html"} on:click={() => store.setView("html")}>
           <span class="icon"><Icon name="html" /></span>
@@ -192,16 +186,6 @@
         >
           <span class="icon"><Icon name="calculator" /></span>
           <span class="label">الآلة الحاسبة</span>
-        </button>
-      {/if}
-      {#if visible("money")}
-        <button
-          class="item"
-          title="عدّ الفلوس — عد الملاحظات وفك المبالغ"
-          on:click={() => window.dispatchEvent(new CustomEvent("noterust:money"))}
-        >
-          <span class="icon"><Icon name="wallet" /></span>
-          <span class="label">عدّ الفلوس</span>
         </button>
       {/if}
     </section>

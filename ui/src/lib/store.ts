@@ -8,7 +8,6 @@ export type View =
   | "finance"
   | "snippets"
   | "board"
-  | "ai"
   | "html"
   | "settings"
   | "trash";
@@ -81,9 +80,28 @@ export async function setCompact(value: boolean) {
     compact.set(value);
     // Entering sticky mode pins the window; leaving it unpins.
     alwaysOnTop.set(value);
+    try {
+      localStorage.setItem(COMPACT_KEY, value ? "1" : "0");
+    } catch {
+      /* storage is optional */
+    }
     toast(value ? "وضع الملاحظة البسيطة — زر ⤢ للخروج" : "رجعت للنافذة الكاملة");
   } catch (error) {
     toast(errorMessage(error), "error");
+  }
+}
+
+/** Storage key for the mode the last session ended in. */
+const COMPACT_KEY = "noterust.compact";
+
+/** True when the app was closed as a sticky note; the flag is cleared as read. */
+export function takeCompactFlag(): boolean {
+  try {
+    const wasCompact = localStorage.getItem(COMPACT_KEY) === "1";
+    if (wasCompact) localStorage.setItem(COMPACT_KEY, "0");
+    return wasCompact;
+  } catch {
+    return false;
   }
 }
 
@@ -210,6 +228,21 @@ export async function setView(next: View) {
     await refreshNotes();
   }
   saveSession();
+}
+
+/** Restores a saved view, skipping one that no longer exists (the old AI tab). */
+export function restoreView(saved: string | undefined | null) {
+  const known: View[] = [
+    "notes",
+    "tasks",
+    "finance",
+    "snippets",
+    "board",
+    "html",
+    "settings",
+    "trash",
+  ];
+  view.set(known.includes(saved as View) ? (saved as View) : "notes");
 }
 
 export async function openNote(id: number, silent = false) {

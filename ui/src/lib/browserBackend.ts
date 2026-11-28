@@ -12,8 +12,6 @@
  */
 
 import type {
-  AiConnection,
-  AiConnectionDraft,
   BackupEntry,
   Category,
   CategoryTotal,
@@ -45,7 +43,6 @@ interface PreviewState {
   tags: Tag[];
   tasks: TaskItem[];
   snippets: Snippet[];
-  aiConnections: AiConnection[];
   categories: Category[];
   transactions: TransactionItem[];
   settings: Record<string, string>;
@@ -342,19 +339,6 @@ function seedState(): PreviewState {
     },
   ];
 
-  const aiConnections: AiConnection[] = [
-    {
-      id: id(),
-      name: "OpenAI",
-      kind: "openai",
-      baseUrl: "https://api.openai.com/v1",
-      apiKey: "sk-preview",
-      model: "gpt-4o-mini",
-      createdAt: t - 12 * day,
-      updatedAt: t - 12 * day,
-    },
-  ];
-
   const versions: NoteVersion[] = [
     {
       id: id(),
@@ -371,7 +355,6 @@ function seedState(): PreviewState {
     tags,
     tasks,
     snippets,
-    aiConnections,
     categories,
     transactions,
     settings: { theme: "dark", font_family: "Cairo", font_size: "16", currency: "EGP" },
@@ -1173,57 +1156,6 @@ function handle(command: string, args: Args): unknown {
         commit();
       }
       return null;
-    }
-
-    // AI -------------------------------------------------------------------
-    case "ai_connections":
-      return state.aiConnections;
-    case "ai_save_connection": {
-      const draft = args.draft ?? {};
-      const existing = draft.id
-        ? state.aiConnections.find((item) => item.id === Number(draft.id))
-        : undefined;
-      if (existing) {
-        existing.name = String(draft.name ?? existing.name);
-        existing.kind = draft.kind ?? existing.kind;
-        existing.baseUrl = String(draft.baseUrl ?? existing.baseUrl);
-        existing.apiKey = String(draft.apiKey ?? existing.apiKey);
-        existing.model = String(draft.model ?? existing.model);
-        existing.updatedAt = now();
-        commit();
-        return existing;
-      }
-      const connection: AiConnection = {
-        id: nextId(),
-        name: String(draft.name ?? "اتصال"),
-        kind: draft.kind ?? "openai",
-        baseUrl: String(draft.baseUrl ?? ""),
-        apiKey: String(draft.apiKey ?? ""),
-        model: String(draft.model ?? ""),
-        createdAt: now(),
-        updatedAt: now(),
-      };
-      state.aiConnections.push(connection);
-      commit();
-      return connection;
-    }
-    case "ai_delete_connection": {
-      state.aiConnections = state.aiConnections.filter((item) => item.id !== Number(args.id));
-      commit();
-      return null;
-    }
-    case "ai_test_connection":
-      return "الاتصال ناجح (معاينة المتصفح)";
-    case "ai_chat": {
-      const connection = state.aiConnections.find((item) => item.id === Number(args.id));
-      const prompt = String(args.prompt ?? "");
-      return [
-        `🧠 رد تجريبي من المعاينة (${connection?.model ?? "no-model"}):`,
-        "",
-        `سؤالك كان: ${prompt.slice(0, 120)}`,
-        "",
-        "في التطبيق الحقيقي الرد بييجي من المزوّد المختار.",
-      ].join("\n");
     }
 
     default:

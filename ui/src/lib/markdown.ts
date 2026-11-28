@@ -42,6 +42,14 @@ const TRASH_ICON =
   'focusable="false"><path d="M3.9 5.7h12.2M8 5.7V4h4v1.7M5.5 5.7l.8 10c.1.8.7 1.4 1.5 1.4h4.4' +
   'c.8 0 1.4-.6 1.5-1.4l.8-10M8.4 8.9v5.2M11.6 8.9v5.2"/></svg>';
 
+/* The colour pipette that opens the eyedropper under an image. */
+const PIPETTE_ICON =
+  '<svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" ' +
+  'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ' +
+  'focusable="false"><path d="M12.2 3.6a2.1 2.1 0 0 1 3 0l1.2 1.2a2.1 2.1 0 0 1 0 3l-2.1 2.1' +
+  '-4.2-4.2 2.1-2.1Z"/><path d="M10.1 5.7 4.6 11.2a2.3 2.3 0 0 0-.6 1.1l-.5 2.5a.6.6 0 0 0 ' +
+  '.7.7l2.5-.5a2.3 2.3 0 0 0 1.1-.6l5.5-5.5"/></svg>';
+
 function parseImageOptions(raw: string | undefined): ImageOptions {
   const options: ImageOptions = { width: 0, rotation: 0 };
   if (!raw) return options;
@@ -79,6 +87,8 @@ function imageMarkup(alt: string, src: string, source: string, options: ImageOpt
     `<button type="button" data-act="rotate-left" title="تدوير لليسار">↺</button>` +
     `<button type="button" data-act="rotate-right" title="تدوير لليمين">↻</button>` +
     `<button type="button" data-act="reset" title="إعادة الحجم والاتجاه">إعادة</button>` +
+    `<button type="button" data-act="pick-color" title="قطارة الألوان — انقر على اللون لنسخه" ` +
+    `aria-label="قطارة الألوان">${PIPETTE_ICON}</button>` +
     `<button type="button" class="md-image-del" data-act="delete-image" title="حذف الصورة" ` +
     `aria-label="حذف الصورة" contenteditable="false">${TRASH_ICON}</button>` +
     `</span>` +

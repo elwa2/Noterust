@@ -169,7 +169,6 @@
           placeholder="ابحث في الملاحظات…"
           bind:value={$searchQuery}
           on:input={onSearchInput}
-          dir="auto"
         />
         {#if $searchQuery}
           <button
@@ -381,6 +380,7 @@
     background: none;
     padding: 6px 0;
     min-width: 0;
+    text-align: start;
   }
 
   .search-icon {

@@ -1,7 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  AiConnection,
-  AiConnectionDraft,
   BackupEntry,
   Category,
   Counts,
@@ -61,12 +59,6 @@ const call = <T>(command: string, args?: Record<string, unknown>) =>
   });
 
 export const api = {
-  aiConnections: () => call<AiConnection[]>("ai_connections"),
-  aiSaveConnection: (draft: AiConnectionDraft) =>
-    call<AiConnection>("ai_save_connection", { draft }),
-  aiDeleteConnection: (id: number) => call<void>("ai_delete_connection", { id }),
-  aiTestConnection: (id: number) => call<string>("ai_test_connection", { id }),
-  aiChat: (id: number, prompt: string) => call<string>("ai_chat", { id, prompt }),
   listNotes: (query: ListQuery) => call<NoteSummary[]>("list_notes", { query }),
   getNote: (id: number) => call<Note>("get_note", { id }),
   createNote: (folderId: number | null) => call<Note>("create_note", { folderId }),

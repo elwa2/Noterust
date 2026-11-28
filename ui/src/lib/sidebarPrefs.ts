@@ -13,10 +13,8 @@ export const SIDEBAR_ITEMS: SidebarItem[] = [
   { id: "finance", name: "الدخل والمصروفات" },
   { id: "snippets", name: "الأكواد والبرومبت" },
   { id: "board", name: "السبورة" },
-  { id: "ai", name: "الذكاء الاصطناعي" },
   { id: "html", name: "معمل HTML" },
   { id: "calculator", name: "الآلة الحاسبة" },
-  { id: "money", name: "عدّ الفلوس" },
 ];
 
 export interface SidebarPrefs {

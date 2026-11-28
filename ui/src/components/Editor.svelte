@@ -83,6 +83,25 @@
   let selectedImage: number | null = null;
   /** Image waiting for the delete confirmation. */
   let pendingDelete: number | null = null;
+  /** Eyedropper sampling the colours of one preview image, or null. */
+  let picker: ColorPicker | null = null;
+
+  /** A running eyedropper: the image, its bitmap and the floating loupe. */
+  interface ColorPicker {
+    index: number;
+    figure: HTMLElement;
+    img: HTMLImageElement;
+    canvas: HTMLCanvasElement;
+    context: CanvasRenderingContext2D;
+    zoom: CanvasRenderingContext2D;
+    swatch: HTMLSpanElement;
+    hex: HTMLSpanElement;
+    loupe: HTMLDivElement;
+    onMove: (event: PointerEvent) => void;
+    onLeave: () => void;
+    onClick: (event: MouseEvent) => void;
+    onKey: (event: KeyboardEvent) => void;
+  }
   /** HTML files open in the rendered preview; the code stays one click away. */
   let htmlPreview = false;
   let htmlPreviewUrl = "";
@@ -115,7 +134,10 @@
   // While the preview has the caret, its DOM is the source of truth: re-rendering
   // it would throw the caret away mid-typing.
   $: if (preview && !readerEditing) previewHtml = renderMarkdown(content, imageAssets);
-  $: if (!preview) previewHtml = "";
+  $: if (!preview) {
+    previewHtml = "";
+    stopColorPicker();
+  }
   $: externalChanged = !!note && $fileChangeNotice === note.id;
   $: trashed = !!note?.deletedAt;
   $: trashDaysLeft = note?.deletedAt
@@ -859,6 +881,11 @@
       askDeleteImage(index);
       return;
     }
+    if (button.dataset.act === "pick-color") {
+      event.stopPropagation();
+      startColorPicker(index, figure);
+      return;
+    }
     const image = figure.querySelector("img");
     const width = Number(figure.dataset.w ?? "0") || Math.round(image?.clientWidth ?? 0);
     const rotation = Number(figure.dataset.r ?? "0");
@@ -902,6 +929,165 @@
     for (const figure of readerEl.querySelectorAll<HTMLElement>(".md-image")) {
       figure.classList.toggle("is-selected", imageIndex(figure) === selectedImage);
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Eyedropper: pick any colour out of an image in the preview
+  // -------------------------------------------------------------------------
+
+  /** `#rrggbb` for one pixel, the form colours are copied in. */
+  function rgbToHex(red: number, green: number, blue: number): string {
+    return `#${[red, green, blue]
+      .map((value) => value.toString(16).padStart(2, "0"))
+      .join("")
+      .toUpperCase()}`;
+  }
+
+  /** The image pixel under the pointer, read from a canvas copy of the image.
+      `offsetX/offsetY` are local to the picture, so a rotation is handled. */
+  function sampleColor(
+    current: ColorPicker,
+    offsetX: number,
+    offsetY: number,
+  ): { hex: string; x: number; y: number } | null {
+    const displayWidth = current.img.offsetWidth || 1;
+    const displayHeight = current.img.offsetHeight || 1;
+    const x = Math.floor((offsetX / displayWidth) * current.canvas.width);
+    const y = Math.floor((offsetY / displayHeight) * current.canvas.height);
+    if (x < 0 || y < 0 || x >= current.canvas.width || y >= current.canvas.height) return null;
+    const pixel = current.context.getImageData(x, y, 1, 1).data;
+    return { hex: rgbToHex(pixel[0], pixel[1], pixel[2]), x, y };
+  }
+
+  /** Repaints the loupe: the pixel blown up, its colour and its hex code. */
+  function paintLoupe(current: ColorPicker, x: number, y: number, hex: string): void {
+    const size = 11;
+    const half = Math.floor(size / 2);
+    current.zoom.clearRect(0, 0, size, size);
+    current.zoom.imageSmoothingEnabled = false;
+    current.zoom.drawImage(current.canvas, x - half, y - half, size, size, 0, 0, size, size);
+    current.swatch.style.background = hex;
+    current.hex.textContent = hex;
+  }
+
+  /** Copies a picked colour and says which one it was. */
+  async function copyColor(hex: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(hex);
+      store.toast(`تم نسخ اللون ${hex}`);
+    } catch {
+      store.toast(`اللون ${hex} — تعذر النسخ`, "error");
+    }
+  }
+
+  /** Turns the eyedropper on for one image; the next click copies its colour. */
+  function startColorPicker(index: number, figure: HTMLElement): void {
+    if (picker?.index === index) {
+      stopColorPicker();
+      return;
+    }
+    stopColorPicker();
+    if (trashed || lockedView) return;
+    const img = figure.querySelector<HTMLImageElement>(".md-image-frame img");
+    if (!img || !img.complete || img.naturalWidth === 0) {
+      store.toast("انتظر اكتمال تحميل الصورة ثم أعد المحاولة", "error");
+      return;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) return;
+    try {
+      context.drawImage(img, 0, 0);
+      // Pictures from another site taint the canvas, so fail before the loupe opens.
+      context.getImageData(0, 0, 1, 1);
+    } catch {
+      store.toast("ألوان الصور من روابط خارجية غير متاحة — ألصق الصورة داخل الملاحظة أولاً", "error");
+      return;
+    }
+
+    const loupe = document.createElement("div");
+    loupe.className = "md-picker-loupe";
+    loupe.dir = "ltr";
+    const zoomCanvas = document.createElement("canvas");
+    zoomCanvas.className = "md-picker-zoom";
+    zoomCanvas.width = 11;
+    zoomCanvas.height = 11;
+    const zoom = zoomCanvas.getContext("2d");
+    if (!zoom) return;
+    const swatch = document.createElement("span");
+    swatch.className = "md-picker-swatch";
+    const hex = document.createElement("span");
+    hex.className = "md-picker-hex";
+    hex.textContent = "—";
+    loupe.append(zoomCanvas, swatch, hex);
+    document.body.append(loupe);
+
+    const current: ColorPicker = {
+      index,
+      figure,
+      img,
+      canvas,
+      context,
+      zoom,
+      swatch,
+      hex,
+      loupe,
+      onMove: () => {},
+      onLeave: () => {},
+      onClick: () => {},
+      onKey: () => {},
+    };
+
+    current.onMove = (event: PointerEvent) => {
+      const sample = sampleColor(current, event.offsetX, event.offsetY);
+      if (!sample) {
+        loupe.style.display = "none";
+        return;
+      }
+      loupe.style.display = "";
+      paintLoupe(current, sample.x, sample.y, sample.hex);
+      loupe.style.left = `${Math.max(8, Math.min(event.clientX + 18, window.innerWidth - 148))}px`;
+      loupe.style.top = `${Math.max(8, Math.min(event.clientY + 18, window.innerHeight - 64))}px`;
+    };
+    current.onLeave = () => {
+      loupe.style.display = "none";
+    };
+    current.onClick = (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const sample = sampleColor(current, event.offsetX, event.offsetY);
+      if (!sample) return;
+      void copyColor(sample.hex);
+      stopColorPicker();
+    };
+    current.onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      stopColorPicker();
+    };
+
+    picker = current;
+    figure.classList.add("is-picking");
+    img.addEventListener("pointermove", current.onMove);
+    img.addEventListener("pointerleave", current.onLeave);
+    img.addEventListener("click", current.onClick, true);
+    document.addEventListener("keydown", current.onKey, true);
+    store.toast("القطارة جاهزة: انقر على أي لون في الصورة لنسخه (Esc للإلغاء)");
+  }
+
+  /** Removes the loupe and every listener of the running eyedropper. */
+  function stopColorPicker(): void {
+    const current = picker;
+    if (!current) return;
+    picker = null;
+    current.img.removeEventListener("pointermove", current.onMove);
+    current.img.removeEventListener("pointerleave", current.onLeave);
+    current.img.removeEventListener("click", current.onClick, true);
+    document.removeEventListener("keydown", current.onKey, true);
+    current.loupe.remove();
+    current.figure.classList.remove("is-picking");
   }
 
   /** Delete removes the selected image, after the same confirmation. */
@@ -971,6 +1157,7 @@
 
   /** Repaints the preview after the note text changed outside the caret. */
   function refreshPreview() {
+    stopColorPicker();
     readerEditing = false;
     // The picture nodes are rebuilt, so any earlier pick is gone with them.
     selectedImage = null;
@@ -1097,6 +1284,7 @@
     handleCommand(command.name);
   });
   onDestroy(() => {
+    stopColorPicker();
     unsubscribe();
     clearTimeout(htmlTimer);
     clearTimeout(saveTimer);
@@ -2013,6 +2201,57 @@
     min-width: 46px;
     text-align: center;
     font-variant-numeric: tabular-nums;
+  }
+
+  /* Eyedropper: the picture turns into a crosshair while it samples colours. */
+  .reader :global(.md-image.is-picking .md-image-frame) {
+    outline: 2px solid var(--text-faint);
+    outline-offset: 4px;
+    border-radius: 8px;
+  }
+
+  .reader :global(.md-image.is-picking .md-image-frame img) {
+    cursor: crosshair;
+  }
+
+  /* The loupe follows the cursor, so it lives on <body> outside the scoped
+     tree and must never swallow the pointer it is tracking. */
+  :global(.md-picker-loupe) {
+    position: fixed;
+    z-index: 80;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px 6px 6px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--bg-elevated);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.38);
+    pointer-events: none;
+    font-size: 12px;
+    line-height: 1;
+  }
+
+  :global(.md-picker-zoom) {
+    width: 42px;
+    height: 42px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    image-rendering: pixelated;
+  }
+
+  :global(.md-picker-swatch) {
+    width: 18px;
+    height: 18px;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    border-radius: 50%;
+  }
+
+  :global(.md-picker-hex) {
+    color: var(--text);
+    font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.5px;
   }
 
   /* Delete button over the image: a small dark disc that turns red on hover.
