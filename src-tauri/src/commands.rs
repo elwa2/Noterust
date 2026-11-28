@@ -1482,8 +1482,13 @@ const MAX_ATTACHMENT_BYTES: usize = 30 * 1024 * 1024;
 /// Stores a pasted image (Base64) in the assets folder and returns its name,
 /// which is what the note text references as `noteimg://<name>`.
 fn write_attachment(paths: &Paths, data: &str, ext: &str) -> Result<String, String> {
-    let ext = image_extension(ext)?;
     let bytes = crate::base64::decode(data)?;
+    store_attachment_bytes(paths, &bytes, ext)
+}
+
+/// Writes image bytes into the assets folder under a fresh name.
+fn store_attachment_bytes(paths: &Paths, bytes: &[u8], ext: &str) -> Result<String, String> {
+    let ext = image_extension(ext)?;
     if bytes.is_empty() {
         return Err("الصورة فارغة".to_string());
     }
@@ -1504,6 +1509,26 @@ fn write_attachment(paths: &Paths, data: &str, ext: &str) -> Result<String, Stri
     }
     std::fs::write(dir.join(&name), &bytes).map_err(|err| format!("تعذر حفظ الصورة: {err}"))?;
     Ok(name)
+}
+
+/// Copies an image dropped on the window into the assets folder, so a dropped
+/// picture is added to the note instead of being read as a text file.
+fn import_attachment_file(paths: &Paths, path: &str) -> Result<String, String> {
+    let source = Path::new(path);
+    let ext = source
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let metadata = std::fs::metadata(source).map_err(|err| format!("تعذر قراءة الصورة: {err}"))?;
+    if !metadata.is_file() {
+        return Err("المسار ليس ملفاً".to_string());
+    }
+    if metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
+        return Err("الصورة أكبر من ٣٠ ميجابايت".to_string());
+    }
+    let bytes = std::fs::read(source).map_err(|err| format!("تعذر قراءة الصورة: {err}"))?;
+    store_attachment_bytes(paths, &bytes, &ext)
 }
 
 /// Reads a stored image back as a `data:` URL for the Markdown preview.
@@ -1639,6 +1664,11 @@ pub fn save_attachment(
     ext: String,
 ) -> Result<String, String> {
     write_attachment(&state.paths, &data, &ext)
+}
+
+#[tauri::command]
+pub fn import_attachment(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    import_attachment_file(&state.paths, &path)
 }
 
 #[tauri::command]

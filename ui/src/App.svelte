@@ -430,7 +430,8 @@
     if (ctrl && event.shiftKey && key === "f") {
       event.preventDefault();
       void store.setView("notes");
-      document.getElementById("global-search")?.focus();
+      // The notes list has no search field of its own: the palette searches it.
+      paletteOpen = true;
       return;
     }
     if (ctrl && key === "p") {
@@ -679,12 +680,52 @@
     }
   }
 
-  /** Opens every dropped file, one tab each, exactly like "Open with". */
+  const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"]);
+
+  function isImagePath(path: string): boolean {
+    const dot = path.lastIndexOf(".");
+    return dot > 0 && IMAGE_EXTENSIONS.has(path.slice(dot + 1).toLowerCase());
+  }
+
+  /** A dropped picture belongs inside the open note, not in a tab of its own. */
+  async function attachDroppedImage(path: string): Promise<void> {
+    if (!$activeTab || $view !== "notes") {
+      store.toast("افتح ملاحظة أولاً لإضافة الصورة", "error");
+      return;
+    }
+    try {
+      const name = await api.importAttachment(path);
+      window.dispatchEvent(new CustomEvent("noterust:attach-image", { detail: name }));
+    } catch (error) {
+      store.toast(store.errorMessage(error), "error");
+    }
+  }
+
+  let lastDropKey = "";
+  let lastDropAt = 0;
+
+  /** Windows reports one drop twice; the same batch must not count twice. */
+  function isRepeatedDrop(paths: string[]): boolean {
+    const key = paths.join("|");
+    const now = Date.now();
+    if (key === lastDropKey && now - lastDropAt < 1500) return true;
+    lastDropKey = key;
+    lastDropAt = now;
+    return false;
+  }
+
+  /** Opens every dropped file, one tab each, exactly like "Open with", and
+      adds dropped pictures to the note that is open. */
   async function handleDroppedFiles(paths: string[]) {
     if (paths.length === 0) return;
+    if (isRepeatedDrop(paths)) return;
     let opened = 0;
     for (const path of paths) {
-      if (await openExternalFile(path)) opened += 1;
+      if (isImagePath(path)) {
+        await attachDroppedImage(path);
+      } else if (await openExternalFile(path)) {
+        opened += 1;
+      }
     }
     if (opened > 0) {
       await store.refreshAll();
@@ -701,7 +742,7 @@
   on:drop={handleDrop}
 >
   <div class="drop-plate" aria-hidden="true">
-    <span><Icon name="importIcon" size={18} /> أفلت الملف هنا للفتح</span>
+    <span><Icon name="importIcon" size={18} /> أفلت الملف هنا للفتح، أو صورة لإضافتها</span>
   </div>
   {#if !$compact}
     <header

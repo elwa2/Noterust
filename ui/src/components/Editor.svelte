@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { api } from "../lib/api";
   import * as store from "../lib/store";
   import {
@@ -69,7 +69,9 @@
   let moreOpen = false;
   let formatOpen = false;
   /** Rendered Markdown preview instead of the raw textarea. */
-  let preview = false;
+  const PREVIEW_KEY = "noterust.preview";
+  /** The app opens in the mode the last session was left in. */
+  let preview = readPreviewChoice();
   /** Rendered preview HTML; refreshed only when the user is not editing it. */
   let previewHtml = "";
   /** True while the caret is inside the editable preview. */
@@ -514,9 +516,21 @@
   // Text helpers
   // -------------------------------------------------------------------------
 
+  /** Types at the caret of the rendered preview when the textarea is not shown. */
+  function typeIntoReader(text: string): boolean {
+    if (!preview || !readerEl || trashed || lockedView) return false;
+    readerEl.focus();
+    document.execCommand("insertText", false, text);
+    onReaderInput();
+    return true;
+  }
+
   function insertText(text: string, caretOffset = text.length) {
     const element = textarea;
-    if (!element) return;
+    if (!element) {
+      typeIntoReader(text);
+      return;
+    }
     const start = element.selectionStart ?? content.length;
     const end = element.selectionEnd ?? start;
     content = content.slice(0, start) + text + content.slice(end);
@@ -530,7 +544,13 @@
 
   function wrapSelection(prefix: string, suffix = prefix) {
     const element = textarea;
-    if (!element) return;
+    if (!element) {
+      // Formatting from the toolbar works in the preview too: the Markdown
+      // markers are typed around the selected text and the note re-renders.
+      const selected = window.getSelection()?.toString() ?? "";
+      typeIntoReader(`${prefix}${selected}${suffix}`);
+      return;
+    }
     const start = element.selectionStart ?? 0;
     const end = element.selectionEnd ?? start;
     const selected = content.slice(start, end);
@@ -784,6 +804,31 @@
     }
   }
 
+  /** A picture dropped on the window arrives as a stored attachment name. */
+  function onAttachedImage(event: Event) {
+    const name = (event as CustomEvent<string>).detail;
+    if (!name || trashed || note?.isLocked) return;
+    insertDroppedImage(`![صورة](noteimg://${name})`);
+    store.toast("أُضيفت الصورة");
+  }
+
+  /** A dropped picture goes where the caret is; when the editor does not have
+      the caret it is appended, so it never turns the first line into the title. */
+  function insertDroppedImage(markdown: string) {
+    if (textarea && document.activeElement === textarea) {
+      insertText(`\n${markdown}\n`);
+      return;
+    }
+    const base = content.replace(/\s+$/, "");
+    content = `${base}${base ? "\n\n" : ""}${markdown}\n`;
+    markDirty();
+  }
+
+  onMount(() => {
+    window.addEventListener("noterust:attach-image", onAttachedImage);
+    return () => window.removeEventListener("noterust:attach-image", onAttachedImage);
+  });
+
   function clipboardImage(event: ClipboardEvent): File | undefined {
     const items = event.clipboardData?.items;
     if (!items) return undefined;
@@ -855,14 +900,60 @@
     }
   }
 
+  /** Puts the caret right after an element inside the editable preview. */
+  function placeCaretAfter(element: HTMLElement) {
+    const selection = window.getSelection();
+    if (!selection) return;
+    const range = document.createRange();
+    range.setStartAfter(element);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    readerEditing = true;
+  }
+
+  /** Blank space under the note becomes the next line the user types on. */
+  function placeCaretOnNewLine() {
+    if (!readerEl) return;
+    let last = readerEl.lastElementChild as HTMLElement | null;
+    const reusable =
+      !!last &&
+      last.tagName === "P" &&
+      !(last.textContent ?? "").trim() &&
+      !last.querySelector("img, table, ul, ol, pre");
+    if (!reusable) {
+      const paragraph = document.createElement("p");
+      paragraph.appendChild(document.createElement("br"));
+      readerEl.appendChild(paragraph);
+      last = paragraph;
+    }
+    readerEl.focus();
+    const selection = window.getSelection();
+    if (!selection) return;
+    const range = document.createRange();
+    range.selectNodeContents(last);
+    range.collapse(false);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    readerEditing = true;
+  }
+
   /** Zoom/rotate buttons and the code-block copy button live in the preview. */
   function onReaderClick(event: MouseEvent) {
     const target = event.target as HTMLElement;
     const button = target.closest<HTMLElement>("button[data-act]");
     if (!button) {
-      // Clicking an image selects it; clicking anywhere else drops the selection.
       const image = target.closest<HTMLElement>("img");
-      selectImage(image ? imageIndex(image.closest<HTMLElement>(".md-image")) : null);
+      const figure = image ? image.closest<HTMLElement>(".md-image") : null;
+      // Clicking an image selects it; clicking anywhere else drops the selection.
+      selectImage(image ? imageIndex(figure) : null);
+      // A click on a picture still has to be a place to write: the caret goes
+      // right after it, and clicking the blank space starts a new line, so a
+      // note whose text sits around an image is never a dead end.
+      if (!trashed && !lockedView) {
+        if (figure) placeCaretAfter(figure);
+        else if (target === readerEl) placeCaretOnNewLine();
+      }
       return;
     }
     if (button.dataset.act === "copy-code") {
@@ -1342,8 +1433,26 @@
     colorOpen = false;
   }
 
+  /** True when the last session ended in the rendered preview. */
+  function readPreviewChoice(): boolean {
+    try {
+      return localStorage.getItem(PREVIEW_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function savePreviewChoice(value: boolean) {
+    try {
+      localStorage.setItem(PREVIEW_KEY, value ? "1" : "0");
+    } catch {
+      /* storage is optional */
+    }
+  }
+
   function togglePreview() {
     preview = !preview;
+    savePreviewChoice(preview);
     closePopovers();
     readerEditing = false;
     // The rendered page and the Markdown preview cannot share the same pane.
@@ -1624,6 +1733,7 @@
           <div
             class="reader scroll"
             class:editing={readerEditing}
+            class:empty={!content.trim() && !trashed && !lockedView}
             dir={directionAttr}
             bind:this={readerEl}
             role="textbox"
@@ -1642,11 +1752,7 @@
               if (dirty) void saveNow();
             }}
           >
-            {#if content.trim()}
-              {@html previewHtml}
-            {:else}
-              <p class="faint" contenteditable="false">لا يوجد نص للمعاينة بعد.</p>
-            {/if}
+            {@html previewHtml}
           </div>
         {:else}
           <textarea
@@ -2085,6 +2191,9 @@
   .reader {
     flex: 1;
     min-height: 0;
+    /* The note always scrolls, even when a tall image fills the pane. */
+    overflow: auto;
+    overscroll-behavior: contain;
     padding: 24px 34px 70px;
     background: var(--bg);
     line-height: 1.95;
@@ -2095,6 +2204,14 @@
   .reader[contenteditable="true"] {
     outline: none;
     cursor: text;
+  }
+
+  /* An empty note still has to accept typing: the hint is CSS-only, so the
+     editor itself stays empty and editable. */
+  .reader.empty::before {
+    content: "اكتب هنا…";
+    color: var(--text-faint);
+    pointer-events: none;
   }
 
   /* Image controls stay clickable while the preview is editable. */

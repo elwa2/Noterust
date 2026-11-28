@@ -190,6 +190,7 @@ export const api = {
   setHtmlPreview: (html: string) => call<void>("set_html_preview", { html }),
   saveAttachment: (data: string, ext: string) =>
     call<string>("save_attachment", { data, ext }),
+  importAttachment: (path: string) => call<string>("import_attachment", { path }),
   readAttachment: (name: string) => call<string>("read_attachment", { name }),
   deleteAttachment: (name: string) => call<void>("delete_attachment", { name }),
   restoreAttachment: (name: string) => call<void>("restore_attachment", { name }),

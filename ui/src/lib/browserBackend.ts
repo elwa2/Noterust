@@ -1131,6 +1131,8 @@ function handle(command: string, args: Args): unknown {
       commit();
       return name;
     }
+    case "import_attachment":
+      throw new Error("استيراد الصور من الجهاز غير متاح في المعاينة");
     case "read_attachment": {
       const name = String(args.name ?? "");
       const data = state.attachments[name];

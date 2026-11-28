@@ -6,7 +6,6 @@
     activeTab,
     folders,
     searchQuery,
-    sortBy,
     view,
     loading,
   } from "../lib/store";
@@ -22,6 +21,8 @@
   $: subtitle = isSearching
     ? `${plural($notes.length, NOUNS.note)} مطابقة`
     : plural($notes.length, NOUNS.note);
+  /** The one-line bar under the list: the last five notes of this view. */
+  let recentOpen = false;
 
   function groupNotes(list: (NoteSummary | SearchHit)[]) {
     const groups: { label: string; items: (NoteSummary | SearchHit)[] }[] = [];
@@ -127,12 +128,6 @@
     }
   }
 
-  let searchTimer: ReturnType<typeof setTimeout>;
-
-  function onSearchInput() {
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => void store.refreshNotes(), 120);
-  }
 </script>
 
 <section class="list-pane">
@@ -161,34 +156,6 @@
       </button>
     </div>
 
-    <div class="controls">
-      <div class="search">
-        <span class="search-icon"><Icon name="search" size={15} /></span>
-        <input
-          id="global-search"
-          placeholder="ابحث في الملاحظات…"
-          bind:value={$searchQuery}
-          on:input={onSearchInput}
-        />
-        {#if $searchQuery}
-          <button
-            class="icon-btn small"
-            title="مسح البحث"
-            on:click={() => {
-              $searchQuery = "";
-              void store.refreshNotes();
-            }}
-          >
-            <Icon name="close" size={13} />
-          </button>
-        {/if}
-      </div>
-      <select bind:value={$sortBy} on:change={() => store.refreshNotes()} title="ترتيب">
-        <option value="updated">التعديل</option>
-        <option value="created">الإنشاء</option>
-        <option value="title">العنوان</option>
-      </select>
-    </div>
   </header>
 
   <div class="scroll items">
@@ -275,6 +242,34 @@
     {/each}
   </div>
 
+  <!-- One thin bar under the list: click it for the last five notes in a line. -->
+  <div class="recent" class:open={recentOpen}>
+    {#if recentOpen}
+      <div class="recent-line">
+        {#each $notes.slice(0, 5) as note (note.id)}
+          <button
+            class="recent-chip"
+            title={note.title || "بدون عنوان"}
+            on:click={() => void store.openNote(note.id)}
+          >
+            {note.title || "بدون عنوان"}
+          </button>
+        {:else}
+          <span class="recent-empty">لا يوجد شيء بعد</span>
+        {/each}
+      </div>
+    {/if}
+    <button
+      class="recent-toggle"
+      aria-expanded={recentOpen}
+      title={$view === "trash" ? "آخر ٥ محذوفة" : "آخر ٥ ملاحظات"}
+      on:click={() => (recentOpen = !recentOpen)}
+    >
+      <span>{$view === "trash" ? "آخر ٥ محذوفة" : "آخر ٥ ملاحظات"}</span>
+      <span class="chev">{recentOpen ? "▾" : "▴"}</span>
+    </button>
+  </div>
+
   {#if menu}
     <div
       class="ctx-layer"
@@ -354,44 +349,76 @@
     padding: 5px 9px;
   }
 
-  .controls {
+  /* One-line bar under the notes: the five most recent ones when opened. */
+  .recent {
+    border-top: 1px solid var(--border);
+    padding: 4px 8px 5px;
     display: flex;
-    gap: 8px;
+    flex-direction: column;
+    gap: 4px;
   }
 
-  .search {
-    flex: 1;
+  .recent-line {
     display: flex;
     align-items: center;
     gap: 6px;
-    background: var(--bg-raised);
+    overflow-x: auto;
+    white-space: nowrap;
+    scrollbar-width: none;
+  }
+
+  .recent-line::-webkit-scrollbar {
+    display: none;
+  }
+
+  .recent-chip {
+    flex: 0 0 auto;
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 3px 9px;
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 0 8px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    color: var(--text-muted);
+    font-family: inherit;
+    font-size: 0.72em;
+    cursor: pointer;
   }
 
-  .search:focus-within {
-    border-color: var(--accent);
+  .recent-chip:hover {
+    color: var(--text);
+    border-color: var(--border-strong);
   }
 
-  .search input {
-    flex: 1;
-    border: none;
-    background: none;
-    padding: 6px 0;
-    min-width: 0;
-    text-align: start;
-  }
-
-  .search-icon {
+  .recent-empty {
     color: var(--text-faint);
-    display: grid;
-    place-items: center;
+    font-size: 0.72em;
   }
 
-  .icon-btn.small {
-    width: 22px;
-    height: 22px;
+  .recent-toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 4px 6px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-faint);
+    font-family: inherit;
+    font-size: 0.72em;
+    cursor: pointer;
+  }
+
+  .recent-toggle:hover {
+    background: var(--bg-hover);
+    color: var(--text-muted);
+  }
+
+  .recent-toggle .chev {
+    margin-inline-start: auto;
   }
 
   .items {

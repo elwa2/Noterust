@@ -321,6 +321,7 @@ fn main() {
             commands::load_html_lab,
             commands::set_html_preview,
             commands::save_attachment,
+            commands::import_attachment,
             commands::read_attachment,
             commands::delete_attachment,
             commands::restore_attachment,
