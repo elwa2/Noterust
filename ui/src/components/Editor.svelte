@@ -21,6 +21,7 @@
     removeImageAt,
     restoreImageAt,
     attachmentName,
+    imageTransform,
   } from "../lib/markdown";
   import type { RemovedImage } from "../lib/markdown";
   import { htmlToMarkdown } from "../lib/htmlToMarkdown";
@@ -268,6 +269,11 @@
 
   function markDirty(typing = false) {
     recordHistory(typing);
+    scheduleAutosave();
+  }
+
+  /** Flags the note as unsaved and queues the debounced write. */
+  function scheduleAutosave() {
     dirty = true;
     saveStatus.set("unsaved");
     scheduleSave();
@@ -299,11 +305,10 @@
   /** Puts one history snapshot back and keeps the shown editor in sync. */
   function applyHistory(text: string) {
     content = text;
+    void restoreHistoryImages(text);
     undoMark = text;
     lastEditAt = 0;
-    dirty = true;
-    saveStatus.set("unsaved");
-    scheduleSave();
+    scheduleAutosave();
     if (preview) {
       refreshPreview();
       void tick().then(() => {
@@ -326,6 +331,32 @@
       textarea.focus();
       textarea.setSelectionRange(caret, caret);
     });
+  }
+
+  /** Undo can bring back a picture the user deleted, so its file returns too and
+      the note never ends up with a broken image. */
+  async function restoreHistoryImages(text: string) {
+    const names = new Set<string>();
+    for (const match of text.matchAll(/!\[[^\]]*\]\(noteimg:\/\/([^)\s]+)/g)) names.add(match[1]);
+    if (names.size === 0) return;
+    const pruned = { ...imageAssets };
+    const missing: string[] = [];
+    for (const name of names) {
+      if (imageAssets[name]) continue;
+      missing.push(name);
+      delete pruned[name];
+    }
+    if (missing.length === 0) return;
+    // The file is only readable again once it leaves the trash.
+    for (const name of missing) {
+      try {
+        await api.restoreAttachment(name);
+      } catch {
+        /* gone for good: the note text is still restored */
+      }
+    }
+    imageAssets = pruned;
+    void loadNoteImages(text);
   }
 
   function undoEdit() {
@@ -674,10 +705,7 @@
     const caret = start + prefix.length + selected.length;
     void tick().then(() => {
       element.focus();
-      element.setSelectionRange(
-        selected ? start + prefix.length : start + prefix.length,
-        selected ? caret : caret,
-      );
+      element.setSelectionRange(start + prefix.length, caret);
     });
   }
 
@@ -1190,8 +1218,12 @@
     const image = figure.querySelector("img");
     const width = Number(figure.dataset.w ?? "0") || Math.round(image?.clientWidth ?? 0);
     const rotation = Number(figure.dataset.r ?? "0");
+    const flipX = figure.dataset.fx === "1";
+    const flipY = figure.dataset.fy === "1";
     let nextWidth = width;
     let nextRotation = rotation;
+    let nextFlipX = flipX;
+    let nextFlipY = flipY;
     switch (button.dataset.act) {
       case "zoom-in":
         nextWidth = Math.min(4000, Math.round(width * 1.25));
@@ -1205,14 +1237,27 @@
       case "rotate-right":
         nextRotation = (rotation + 90) % 360;
         break;
+      case "flip-horizontal":
+        nextFlipX = !flipX;
+        break;
+      case "flip-vertical":
+        nextFlipY = !flipY;
+        break;
       case "reset":
         nextWidth = 0;
         nextRotation = 0;
+        nextFlipX = false;
+        nextFlipY = false;
         break;
       default:
         return;
     }
-    content = setImageOptions(content, index, { width: nextWidth, rotation: nextRotation });
+    content = setImageOptions(content, index, {
+      width: nextWidth,
+      rotation: nextRotation,
+      flipX: nextFlipX,
+      flipY: nextFlipY,
+    });
     markDirty();
     // The picture is redrawn in place. Re-rendering the whole preview would
     // rebuild the tool bar under the pointer, so the next click would miss it
@@ -1220,15 +1265,27 @@
     readerEditing = true;
     figure.dataset.w = String(nextWidth);
     figure.dataset.r = String(nextRotation);
+    figure.dataset.fx = nextFlipX ? "1" : "0";
+    figure.dataset.fy = nextFlipY ? "1" : "0";
     const picture = figure.querySelector<HTMLImageElement>(".md-image-frame img");
     if (picture) {
       picture.style.width = nextWidth > 0 ? `${nextWidth}px` : "";
-      picture.style.transform = nextRotation !== 0 ? `rotate(${nextRotation}deg)` : "";
+      picture.style.transform = imageTransform(nextRotation, nextFlipX, nextFlipY);
     }
     const zoomLabel = figure.querySelector<HTMLElement>(".md-image-zoom");
-    if (zoomLabel) zoomLabel.textContent = nextWidth > 0 ? `${nextWidth}px` : "100%";
+    if (zoomLabel) zoomLabel.textContent = nextWidth > 0 ? `${nextWidth}px` : "تلقائي";
+    syncToggle(figure, "flip-horizontal", nextFlipX);
+    syncToggle(figure, "flip-vertical", nextFlipY);
     layoutImages();
     void tick().then(refreshReader);
+  }
+
+  /** Keeps a mirror button's pressed look in step with the picture. */
+  function syncToggle(figure: HTMLElement, act: string, on: boolean) {
+    const toggle = figure.querySelector<HTMLElement>(`button[data-act="${act}"]`);
+    if (!toggle) return;
+    toggle.classList.toggle("is-on", on);
+    toggle.setAttribute("aria-pressed", on ? "true" : "false");
   }
 
   /** Index of the image a preview element belongs to, or -1. */
@@ -2228,6 +2285,9 @@
     min-width: 0;
     background: var(--bg);
     position: relative;
+    /* Shared by the preview and the raw editor, so switching modes never
+       changes the note's line spacing. */
+    --read-line: 1.55;
   }
 
   /* Sticky-note mode: no tab strip, no folder picker — just the note. */
@@ -2655,9 +2715,12 @@
     overscroll-behavior: contain;
     padding: 24px 34px 70px;
     background: var(--bg);
-    line-height: 1.95;
+    line-height: var(--read-line);
     font-size: 1.02em;
     overflow-wrap: anywhere;
+    /* One knob for the gap between paragraphs and blocks, so the note keeps
+       the same rhythm everywhere. */
+    --read-gap: 0.65em;
   }
 
   .reader[contenteditable="true"] {
@@ -2684,8 +2747,8 @@
   .reader :global(h4),
   .reader :global(h5),
   .reader :global(h6) {
-    margin: 1.4em 0 0.5em;
-    line-height: 1.5;
+    margin: 1.2em 0 0.45em;
+    line-height: 1.45;
   }
 
   .reader :global(h1) {
@@ -2703,12 +2766,12 @@
   }
 
   .reader :global(p) {
-    margin: 0 0 0.9em;
+    margin: 0 0 var(--read-gap);
   }
 
   /* Images: pasted screenshots plus zoom/rotate controls under each one. */
   .reader :global(.md-image) {
-    margin: 1.1em 0;
+    margin: 0.9em 0;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -2748,10 +2811,14 @@
     z-index: 2;
     display: flex;
     align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
     gap: 2px;
+    row-gap: 2px;
+    max-width: 100%;
     padding: 3px 7px;
     border: 1px solid var(--border-strong);
-    border-radius: 999px;
+    border-radius: 14px;
     background: var(--bg-raised);
     box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
     font-size: 0.8em;
@@ -2759,6 +2826,10 @@
   }
 
   .reader :global(.md-image-tools button) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 26px;
     background: transparent;
     border: 0;
     color: var(--text-muted, var(--text-faint));
@@ -2770,6 +2841,22 @@
     line-height: 1.7;
   }
 
+  .reader :global(.md-image-tools svg) {
+    width: 15px;
+    height: 15px;
+    display: block;
+  }
+
+  /* Thin rules split the bar into zoom · rotate · flip · reset · tools. */
+  .reader :global(.md-image-sep) {
+    flex: 0 0 auto;
+    width: 1px;
+    height: 14px;
+    margin: 0 3px;
+    background: var(--border-strong);
+    opacity: 0.55;
+  }
+
   .reader :global(.md-image-tools button:focus-visible) {
     outline: 1px solid var(--accent);
   }
@@ -2779,8 +2866,14 @@
     color: var(--text);
   }
 
+  /* A mirror that is currently on. */
+  .reader :global(.md-image-tools button.is-on) {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--accent);
+  }
+
   .reader :global(.md-image-zoom) {
-    min-width: 46px;
+    min-width: 52px;
     text-align: center;
     font-variant-numeric: tabular-nums;
   }
@@ -2940,12 +3033,12 @@
 
   .reader :global(ul),
   .reader :global(ol) {
-    margin: 0 0 0.9em;
+    margin: 0 0 var(--read-gap);
     padding-inline-start: 1.5em;
   }
 
   .reader :global(li) {
-    margin: 0.25em 0;
+    margin: 0.15em 0;
   }
 
   .reader :global(li.md-nested) {
@@ -2969,7 +3062,7 @@
     display: inline-grid;
     place-items: center;
     font-size: 0.7em;
-    margin-top: 6px;
+    margin-top: 4px;
     flex: 0 0 auto;
   }
 
@@ -2985,7 +3078,7 @@
   }
 
   .reader :global(blockquote) {
-    margin: 0 0 1em;
+    margin: 0 0 var(--read-gap);
     padding: 8px 14px;
     border-inline-start: 3px solid var(--accent);
     background: var(--bg-elevated);
@@ -2996,7 +3089,7 @@
   .reader :global(hr) {
     border: none;
     border-top: 1px solid var(--border);
-    margin: 1.6em 0;
+    margin: 1.2em 0;
   }
 
   .reader :global(code) {
@@ -3013,7 +3106,7 @@
 
   .reader :global(.md-code-block) {
     position: relative;
-    margin: 0 0 1em;
+    margin: 0 0 var(--read-gap);
   }
 
   .reader :global(.md-copy) {
@@ -3035,10 +3128,8 @@
     border-color: var(--accent);
   }
 
-  .reader :global(.md-code-block pre.md-code) {
-    margin: 0;
-  }
-
+  /* The gap under a code block belongs to its wrapper, so the block keeps one
+     bottom margin whether it is followed by text or sits at the note's end. */
   .reader :global(pre.md-code) {
     direction: ltr;
     text-align: left;
@@ -3047,7 +3138,7 @@
     border-radius: var(--radius-sm);
     padding: 14px 16px;
     overflow-x: auto;
-    margin: 0 0 1em;
+    margin: 0;
     line-height: 1.65;
   }
 
@@ -3062,7 +3153,7 @@
 
   .reader :global(.md-table-wrap) {
     overflow-x: auto;
-    margin: 0 0 1em;
+    margin: 0 0 var(--read-gap);
   }
 
   .reader :global(table) {
@@ -3095,7 +3186,7 @@
     background: var(--bg);
     padding: 18px 24px 28px;
     resize: none;
-    line-height: 1.9;
+    line-height: var(--read-line);
     font-family: var(--font-family);
     font-size: 1em;
     caret-color: var(--accent);

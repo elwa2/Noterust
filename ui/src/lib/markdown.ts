@@ -25,10 +25,15 @@ function escapeHtml(text: string): string {
 let imageAssets: Record<string, string> = {};
 let imageIndex = 0;
 
-/** `{w=320 r=90}` after an image adds a width in pixels and a rotation. */
+/** `{w=320 r=90 fx=1 fy=1}` after an image adds a width in pixels, a rotation
+    and the two mirrors. Missing keys keep the picture as it is. */
 export interface ImageOptions {
   width: number;
   rotation: number;
+  /** Mirrored left to right. */
+  flipX: boolean;
+  /** Mirrored top to bottom. */
+  flipY: boolean;
 }
 
 const IMAGE_RE = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)(?:\{([^}]*)\})?/g;
@@ -46,6 +51,30 @@ const TRASH_ICON =
   'focusable="false"><path d="M3.9 5.7h12.2M8 5.7V4h4v1.7M5.5 5.7l.8 10c.1.8.7 1.4 1.5 1.4h4.4' +
   'c.8 0 1.4-.6 1.5-1.4l.8-10M8.4 8.9v5.2M11.6 8.9v5.2"/></svg>';
 
+/* The mirror glyphs: two solid halves around a dashed axis. */
+const FLIP_H_ICON =
+  '<svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" ' +
+  'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ' +
+  'focusable="false"><path d="M10 2.7v14.6" stroke-dasharray="2 2.4"/>' +
+  '<path d="M7.6 5.5 3.4 10l4.2 4.5V5.5Z" fill="currentColor" stroke="none"/>' +
+  '<path d="M12.4 5.5 16.6 10l-4.2 4.5V5.5Z" fill="currentColor" stroke="none"/></svg>';
+const FLIP_V_ICON =
+  '<svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" ' +
+  'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ' +
+  'focusable="false"><path d="M2.7 10h14.6" stroke-dasharray="2 2.4"/>' +
+  '<path d="M5.5 7.6 10 3.4l4.5 4.2H5.5Z" fill="currentColor" stroke="none"/>' +
+  '<path d="M5.5 12.4 10 16.6l4.5-4.2H5.5Z" fill="currentColor" stroke="none"/></svg>';
+
+/* Quarter-turn arrows, drawn in-house like the rest of the toolbar. */
+const ROTATE_LEFT_ICON =
+  '<svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" ' +
+  'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ' +
+  'focusable="false"><path d="M4.3 8.1a6.1 6.1 0 1 1 .7 5.2"/><path d="M3.6 4.2v4.1h4.1"/></svg>';
+const ROTATE_RIGHT_ICON =
+  '<svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" ' +
+  'stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ' +
+  'focusable="false"><path d="M15.7 8.1a6.1 6.1 0 1 0-.7 5.2"/><path d="M16.4 4.2v4.1h-4.1"/></svg>';
+
 /* The colour pipette that opens the eyedropper under an image. */
 const PIPETTE_ICON =
   '<svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" ' +
@@ -55,7 +84,7 @@ const PIPETTE_ICON =
   '.7.7l2.5-.5a2.3 2.3 0 0 0 1.1-.6l5.5-5.5"/></svg>';
 
 function parseImageOptions(raw: string | undefined): ImageOptions {
-  const options: ImageOptions = { width: 0, rotation: 0 };
+  const options: ImageOptions = { width: 0, rotation: 0, flipX: false, flipY: false };
   if (!raw) return options;
   for (const part of raw.split(/[\s,;]+/)) {
     const [key, value] = part.split("=");
@@ -63,37 +92,61 @@ function parseImageOptions(raw: string | undefined): ImageOptions {
     if (!Number.isFinite(number)) continue;
     if (key === "w" || key === "width") options.width = Math.max(40, Math.min(4000, number));
     if (key === "r" || key === "rotate") options.rotation = ((number % 360) + 360) % 360;
+    if (key === "fx" || key === "flipx") options.flipX = number !== 0;
+    if (key === "fy" || key === "flipy") options.flipY = number !== 0;
   }
   return options;
 }
 
+/** The CSS transform that applies a picture's rotation and both mirrors. */
+export function imageTransform(rotation: number, flipX: boolean, flipY: boolean): string {
+  const angle = ((Math.round(rotation) % 360) + 360) % 360;
+  const parts: string[] = [];
+  if (angle !== 0) parts.push(`rotate(${angle}deg)`);
+  if (flipX) parts.push("scaleX(-1)");
+  if (flipY) parts.push("scaleY(-1)");
+  return parts.join(" ");
+}
+
 function imageMarkup(alt: string, src: string, source: string, options: ImageOptions): string {
-  const { width, rotation } = options;
-  const style = [
-    width > 0 ? `width:${width}px` : "",
-    rotation !== 0 ? `transform:rotate(${rotation}deg)` : "",
-  ]
+  const { width, rotation, flipX, flipY } = options;
+  const transform = imageTransform(rotation, flipX, flipY);
+  const style = [width > 0 ? `width:${width}px` : "", transform ? `transform:${transform}` : ""]
     .filter(Boolean)
     .join(";");
   const index = imageIndex;
   imageIndex += 1;
+  // A mirror is a toggle: the button shows whether it is on, so pressing it
+  // twice is obviously back where it started.
+  const mirror = (act: string, on: boolean, title: string, icon: string): string =>
+    `<button type="button" class="md-image-toggle${on ? " is-on" : ""}" data-act="${act}" ` +
+    `title="${title}" aria-label="${title}" aria-pressed="${on}">${icon}</button>`;
   return (
     // The picture is one atomic block: without contenteditable="false" a
     // newline typed next to it makes the browser split the span and clone the
     // controls, which then drop below the note.
-    `<span class="md-image" dir="rtl" data-img="${index}" data-w="${width}" data-r="${rotation}" data-src="${source}" contenteditable="false">` +
+    `<span class="md-image" dir="rtl" data-img="${index}" data-w="${width}" data-r="${rotation}" ` +
+    `data-fx="${flipX ? 1 : 0}" data-fy="${flipY ? 1 : 0}" data-src="${source}" contenteditable="false">` +
     `<span class="md-image-frame">` +
     `<img alt="${alt}" src="${src}" loading="lazy"${style ? ` style="${style}"` : ""} />` +
     `<button type="button" class="md-image-delete" data-act="delete-image" title="حذف الصورة" ` +
     `aria-label="حذف الصورة" contenteditable="false">${TRASH_ICON}</button>` +
     `</span>` +
     `<span class="md-image-tools" dir="ltr">` +
-    `<button type="button" data-act="zoom-out" title="تصغير">−</button>` +
-    `<span class="md-image-zoom">${width > 0 ? `${width}px` : "100%"}</span>` +
-    `<button type="button" data-act="zoom-in" title="تكبير">+</button>` +
-    `<button type="button" data-act="rotate-left" title="تدوير لليسار">↺</button>` +
-    `<button type="button" data-act="rotate-right" title="تدوير لليمين">↻</button>` +
-    `<button type="button" data-act="reset" title="إعادة الحجم والاتجاه">إعادة</button>` +
+    `<button type="button" data-act="zoom-out" title="تصغير الصورة" aria-label="تصغير الصورة">−</button>` +
+    `<span class="md-image-zoom" title="عرض الصورة">${width > 0 ? `${width}px` : "تلقائي"}</span>` +
+    `<button type="button" data-act="zoom-in" title="تكبير الصورة" aria-label="تكبير الصورة">+</button>` +
+    `<span class="md-image-sep" aria-hidden="true"></span>` +
+    `<button type="button" data-act="rotate-left" title="تدوير 90° لليسار" ` +
+    `aria-label="تدوير 90 درجة لليسار">${ROTATE_LEFT_ICON}</button>` +
+    `<button type="button" data-act="rotate-right" title="تدوير 90° لليمين" ` +
+    `aria-label="تدوير 90 درجة لليمين">${ROTATE_RIGHT_ICON}</button>` +
+    `<span class="md-image-sep" aria-hidden="true"></span>` +
+    mirror("flip-horizontal", flipX, "قلب أفقي", FLIP_H_ICON) +
+    mirror("flip-vertical", flipY, "قلب رأسي", FLIP_V_ICON) +
+    `<span class="md-image-sep" aria-hidden="true"></span>` +
+    `<button type="button" data-act="reset" title="إعادة الحجم والاتجاه والقلب">إعادة</button>` +
+    `<span class="md-image-sep" aria-hidden="true"></span>` +
     `<button type="button" data-act="pick-color" title="قطارة الألوان — انقر على اللون لنسخه" ` +
     `aria-label="قطارة الألوان">${PIPETTE_ICON}</button>` +
     `<button type="button" class="md-image-del" data-act="delete-image" title="حذف الصورة" ` +
@@ -175,6 +228,8 @@ export function setImageOptions(source: string, index: number, options: ImageOpt
   if (options.width > 0) parts.push(`w=${Math.round(options.width)}`);
   const rotation = ((Math.round(options.rotation) % 360) + 360) % 360;
   if (rotation !== 0) parts.push(`r=${rotation}`);
+  if (options.flipX) parts.push("fx=1");
+  if (options.flipY) parts.push("fy=1");
   const suffix = parts.length > 0 ? `{${parts.join(" ")}}` : "";
   // Count only images the preview actually renders. `findImages` skips fenced
   // code, so using IMAGE_RE on the whole note would edit the wrong picture

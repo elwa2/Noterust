@@ -46,6 +46,8 @@ function inline(node: Node): string {
         const options: string[] = [];
         if (width > 0) options.push(`w=${Math.round(width)}`);
         if (rotation !== 0) options.push(`r=${((rotation % 360) + 360) % 360}`);
+        if (el.dataset.fx === "1") options.push("fx=1");
+        if (el.dataset.fy === "1") options.push("fy=1");
         const suffix = options.length > 0 ? `{${options.join(" ")}}` : "";
         return `![${alt}](${source})${suffix}`;
       }
