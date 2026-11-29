@@ -13,6 +13,7 @@
   import DevTools from "./DevTools.svelte";
 
   const STORAGE_KEY = "noterust.code.draft";
+  const TAB_KEY = "noterust.code.tab";
 
   const SAMPLE = `/** الصق أي كود هنا: اللغة بتتعرّف لوحدها والتلوين بيشتغل فورًا. */
 const greeting = (name) => {
@@ -33,7 +34,7 @@ console.log(greeting("NoteRust"));`;
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   let paintTimer: ReturnType<typeof setTimeout> | undefined;
   let ready = false;
-  /** "editor" is the code editor, "tools" the developer tools panel. */
+  /** Both panels stay mounted so the editor and the tools keep their state. */
   let tab: "editor" | "tools" = "editor";
 
   $: detected = detectLanguage(code);
@@ -46,6 +47,8 @@ console.log(greeting("NoteRust"));`;
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) code = saved;
+      const savedTab = localStorage.getItem(TAB_KEY);
+      if (savedTab === "editor" || savedTab === "tools") tab = savedTab;
     } catch {
       /* storage is optional */
     }
@@ -57,6 +60,30 @@ console.log(greeting("NoteRust"));`;
     clearTimeout(saveTimer);
     clearTimeout(paintTimer);
   });
+
+  function setTab(next: "editor" | "tools") {
+    tab = next;
+    try {
+      localStorage.setItem(TAB_KEY, next);
+    } catch {
+      /* storage is optional */
+    }
+  }
+
+  /** Arrow keys follow the visual RTL order of the segmented tabs. */
+  function onTabKeydown(event: KeyboardEvent) {
+    const order: ("editor" | "tools")[] = ["editor", "tools"];
+    const current = order.indexOf(tab);
+    let next: "editor" | "tools" | null = null;
+    if (event.key === "ArrowLeft" || event.key === "ArrowDown") next = order[(current + 1) % order.length];
+    else if (event.key === "ArrowRight" || event.key === "ArrowUp") next = order[(current - 1 + order.length) % order.length];
+    else if (event.key === "Home") next = order[0];
+    else if (event.key === "End") next = order[order.length - 1];
+    if (!next) return;
+    event.preventDefault();
+    setTab(next);
+    document.getElementById(`cl-tab-${next}`)?.focus();
+  }
 
   /** Colours follow the text shortly after the last keystroke. */
   function schedulePaint(text: string, language: LanguageId) {
@@ -139,67 +166,110 @@ console.log(greeting("NoteRust"));`;
 </script>
 
 <div class="code-lab">
-  <div class="cl-tabs" role="tablist" aria-label="معمل الكود">
-    <button class="cl-tab" class:active={tab === "editor"} role="tab" aria-selected={tab === "editor"} on:click={() => (tab = "editor")}>
-      <Icon name="compose" size={15} />
-      <span>محرر الكود</span>
-    </button>
-    <button class="cl-tab" class:active={tab === "tools"} role="tab" aria-selected={tab === "tools"} on:click={() => (tab = "tools")}>
-      <Icon name="sparkle" size={15} />
-      <span>أدوات المطورين</span>
-    </button>
-  </div>
-
-  {#if tab === "editor"}
   <header class="cl-head">
-    <div class="cl-title">
-      <Icon name="terminal" size={16} />
-      <strong>معمل الكود</strong>
-      <span class="lang-badge">
-        {languageLabel(active)}{lang === "auto" ? " · تلقائي" : ""}
+    <div class="cl-brand">
+      <span class="cl-brand-icon"><Icon name="terminal" size={17} /></span>
+      <span class="cl-brand-copy">
+        <strong>معمل الكود</strong>
+        <small>مساحة عمل محلية وسريعة</small>
       </span>
     </div>
-    <span class="spacer"></span>
-    <select class="cl-select" bind:value={lang} title="لغة الكود">
-      <option value="auto">تلقائي</option>
-      {#each LANGUAGES as item (item.id)}
-        <option value={item.id}>{item.label}</option>
-      {/each}
-    </select>
-    <button class="btn small" on:click={loadSample} title="كود تجريبي">مثال</button>
-    <button class="btn small" on:click={copyAll} title="نسخ كل الكود">نسخ</button>
-    <button class="btn small ghost" on:click={clearCode} title="مسح الكود">مسح</button>
-    <span class="cl-saved">{savedAt ? "محفوظ تلقائيًا" : ""}</span>
+
+    <div class="cl-switch" role="tablist" aria-label="أقسام معمل الكود" on:keydown={onTabKeydown}>
+      <button
+        id="cl-tab-editor"
+        class="cl-segment"
+        class:active={tab === "editor"}
+        role="tab"
+        aria-selected={tab === "editor"}
+        aria-controls="cl-panel-editor"
+        tabindex={tab === "editor" ? 0 : -1}
+        on:click={() => setTab("editor")}
+      >
+        <Icon name="compose" size={15} />
+        <span>محرر الكود</span>
+      </button>
+      <button
+        id="cl-tab-tools"
+        class="cl-segment"
+        class:active={tab === "tools"}
+        role="tab"
+        aria-selected={tab === "tools"}
+        aria-controls="cl-panel-tools"
+        tabindex={tab === "tools" ? 0 : -1}
+        on:click={() => setTab("tools")}
+      >
+        <Icon name="sparkle" size={15} />
+        <span>أدوات المطورين</span>
+      </button>
+    </div>
+
+    <span class="cl-spacer"></span>
+    <span class="cl-privacy"><Icon name="check" size={13} /> كل شيء على جهازك</span>
   </header>
 
-  <div class="cl-body">
-    <div class="cl-gutter" bind:this={gutterEl} aria-hidden="true">
-      {#each numbers as number (number)}
-        <span>{number}</span>
-      {/each}
+  <section
+    id="cl-panel-editor"
+    class="cl-panel"
+    class:visible={tab === "editor"}
+    role="tabpanel"
+    aria-labelledby="cl-tab-editor"
+    aria-hidden={tab !== "editor"}
+  >
+    <div class="cl-subhead">
+      <span class="cl-badge">
+        {languageLabel(active)}{lang === "auto" ? " · تلقائي" : ""}
+      </span>
+      <span class="cl-spacer"></span>
+      <select class="cl-select" bind:value={lang} aria-label="لغة الكود" title="لغة الكود">
+        <option value="auto">تلقائي</option>
+        {#each LANGUAGES as item (item.id)}
+          <option value={item.id}>{item.label}</option>
+        {/each}
+      </select>
+      <button class="btn small" on:click={loadSample} title="كود تجريبي">مثال</button>
+      <button class="btn small" on:click={copyAll} title="نسخ كل الكود">نسخ</button>
+      <button class="btn small ghost" on:click={clearCode} title="مسح الكود">مسح</button>
+      <span class="cl-saved">{savedAt ? "محفوظ تلقائيًا" : "يُحفظ تلقائيًا"}</span>
     </div>
-    <div class="cl-editor">
-      <pre class="cl-highlight" bind:this={highlightEl} aria-hidden="true"><code>{@html highlighted}</code></pre>
-      <textarea
-        class="cl-input"
-        bind:this={input}
-        bind:value={code}
-        spellcheck="false"
-        autocomplete="off"
-        autocapitalize="off"
-        autocorrect="off"
-        dir="ltr"
-        wrap="off"
-        aria-label="محرر الكود"
-        placeholder="الصق الكود هنا…"
-        on:scroll={syncScroll}
-        on:keydown={onKeydown}
-      ></textarea>
+
+    <div class="cl-body">
+      <div class="cl-gutter" bind:this={gutterEl} aria-hidden="true">
+        {#each numbers as number (number)}
+          <span>{number}</span>
+        {/each}
+      </div>
+      <div class="cl-editor">
+        <pre class="cl-highlight" bind:this={highlightEl} dir="ltr" aria-hidden="true"><code>{@html highlighted}</code></pre>
+        <textarea
+          class="cl-input"
+          bind:this={input}
+          bind:value={code}
+          spellcheck="false"
+          autocomplete="off"
+          autocapitalize="off"
+          autocorrect="off"
+          dir="ltr"
+          wrap="off"
+          aria-label="محرر الكود"
+          placeholder="الصق الكود هنا…"
+          on:scroll={syncScroll}
+          on:keydown={onKeydown}
+        ></textarea>
+      </div>
     </div>
-  </div>
-  {:else}
+  </section>
+
+  <section
+    id="cl-panel-tools"
+    class="cl-panel"
+    class:visible={tab === "tools"}
+    role="tabpanel"
+    aria-labelledby="cl-tab-tools"
+    aria-hidden={tab !== "tools"}
+  >
     <DevTools />
-  {/if}
+  </section>
 </div>
 
 <style>
@@ -211,40 +281,107 @@ console.log(greeting("NoteRust"));`;
     background: var(--bg);
   }
 
-  .cl-tabs {
+  .cl-head {
     display: flex;
-    gap: 4px;
-    padding: 6px 12px;
+    align-items: center;
+    gap: 14px;
+    padding: 9px 14px;
     border-bottom: 1px solid var(--border);
     background: var(--bg-elevated);
+    flex-wrap: wrap;
   }
 
-  .cl-tab {
+  .cl-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+  }
+
+  .cl-brand-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .cl-brand-copy {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.2;
+  }
+
+  .cl-brand-copy strong {
+    font-size: 0.9em;
+  }
+
+  .cl-brand-copy small {
+    color: var(--text-faint);
+    font-size: 0.68em;
+  }
+
+  .cl-switch {
+    display: inline-flex;
+    gap: 3px;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--bg);
+  }
+
+  .cl-segment {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 6px 12px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-sm);
+    padding: 5px 13px;
+    border: 0;
+    border-radius: 999px;
     background: transparent;
     color: var(--text-muted);
     font: inherit;
-    font-size: 0.82em;
+    font-size: 0.8em;
+    white-space: nowrap;
     cursor: pointer;
   }
 
-  .cl-tab:hover {
+  .cl-segment:hover {
     background: var(--bg-hover);
     color: var(--text);
   }
 
-  .cl-tab.active {
-    background: var(--accent-soft);
-    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-    color: var(--text);
+  .cl-segment.active {
+    background: var(--accent);
+    color: var(--accent-text);
   }
 
-  .cl-head {
+  .cl-spacer {
+    flex: 1;
+  }
+
+  .cl-privacy {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--text-faint);
+    font-size: 0.72em;
+    white-space: nowrap;
+  }
+
+  .cl-panel {
+    display: none;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .cl-panel.visible {
+    display: flex;
+  }
+
+  .cl-subhead {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -254,15 +391,8 @@ console.log(greeting("NoteRust"));`;
     flex-wrap: wrap;
   }
 
-  .cl-title {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    color: var(--text);
-  }
-
-  .lang-badge {
-    padding: 1px 8px;
+  .cl-badge {
+    padding: 2px 9px;
     border-radius: 999px;
     background: var(--accent-soft);
     color: var(--accent);
@@ -278,6 +408,7 @@ console.log(greeting("NoteRust"));`;
   .cl-saved {
     color: var(--text-faint);
     font-size: 0.72em;
+    white-space: nowrap;
   }
 
   .cl-body {
@@ -290,11 +421,12 @@ console.log(greeting("NoteRust"));`;
     flex: 0 0 auto;
     min-width: 48px;
     overflow: hidden;
-    padding: 10px 8px 10px 0;
+    padding-block: 10px;
+    padding-inline: 0 8px;
     border-inline-end: 1px solid var(--border);
     background: var(--bg-elevated);
     color: var(--text-faint);
-    text-align: right;
+    text-align: end;
     user-select: none;
     font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
     font-size: 13px;
@@ -332,6 +464,7 @@ console.log(greeting("NoteRust"));`;
 
   .cl-highlight {
     overflow: hidden;
+    direction: ltr;
     pointer-events: none;
     color: var(--text);
   }
@@ -436,5 +569,15 @@ console.log(greeting("NoteRust"));`;
 
   :global(:root[data-theme="light"]) .cl-highlight :global(.tok-meta) {
     color: #6d28d9;
+  }
+
+  @media (max-width: 720px) {
+    .cl-privacy {
+      display: none;
+    }
+
+    .cl-head {
+      gap: 10px;
+    }
   }
 </style>
