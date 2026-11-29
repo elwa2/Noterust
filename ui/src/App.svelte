@@ -28,6 +28,7 @@
   import SnippetsView from "./components/SnippetsView.svelte";
   import WhiteboardView from "./components/WhiteboardView.svelte";
   import HtmlView from "./components/HtmlView.svelte";
+  import CodeLab from "./components/CodeLab.svelte";
   import SettingsView from "./components/SettingsView.svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
   import HelpDialog from "./components/HelpDialog.svelte";
@@ -243,7 +244,18 @@
     window.addEventListener("resize", syncNarrowLayout);
     themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
     themeMedia.addEventListener("change", applyTheme);
-    void api.uiReady("window").catch(() => undefined);
+    // The window is created hidden, so nobody ever sees an unpainted black
+    // frame: the first painted frame reveals it.
+    let revealed = false;
+    const revealWindow = () => {
+      if (revealed) return;
+      revealed = true;
+      void api.uiReady("window").catch(() => undefined);
+    };
+    requestAnimationFrame(() => requestAnimationFrame(revealWindow));
+    // A hidden window can stop animation frames, so the reveal never depends
+    // on them alone.
+    setTimeout(revealWindow, 250);
     void bootstrap();
 
     const unlisteners = [
@@ -422,10 +434,10 @@
       toggleSidebar();
       return;
     }
-    if (ctrl && ["1", "2", "3", "4", "5", "6"].includes(event.key) && !event.shiftKey) {
+    if (ctrl && ["1", "2", "3", "4", "5", "6", "7"].includes(event.key) && !event.shiftKey) {
       event.preventDefault();
       void store.setView(
-        (["notes", "tasks", "finance", "snippets", "board", "html"] as const)[
+        (["notes", "tasks", "finance", "snippets", "board", "html", "code"] as const)[
           Number(event.key) - 1
         ],
       );
@@ -855,6 +867,8 @@
     <WhiteboardView />
   {:else if $view === "html"}
     <HtmlView />
+  {:else if $view === "code"}
+    <CodeLab />
   {:else if $view === "settings"}
     <SettingsView />
   {/if}

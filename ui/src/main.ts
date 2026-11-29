@@ -24,6 +24,8 @@ async function start() {
     installBrowserBackend();
   }
   mount(App, { target });
+  // The app owns the window now: the startup skeleton has done its job.
+  document.getElementById("boot")?.remove();
 }
 
 void start();

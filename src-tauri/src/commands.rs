@@ -20,7 +20,7 @@ use noterust_db::tasks::TaskDraft;
 use noterust_db::{Db, DbError, ListQuery, SortBy};
 use noterust_fileio::{watch_path, TextDocument};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::paths::Paths;
 use crate::watcher::{stop_watching as stop_file_watching, watch_note};
@@ -1659,13 +1659,23 @@ pub fn set_html_preview(state: State<'_, AppState>, html: String) -> Result<(), 
 
 /// Reports how long the window took to become usable, so the log shows whether
 /// a slow start comes from the database or from the frontend.
+///
+/// The main window is created hidden (see `tauri.conf.json`), so the first
+/// painted frame is what reveals it — the user never sees an empty black
+/// webview while the bundle starts up.
 #[tauri::command]
-pub fn ui_ready(stage: String) -> u64 {
+pub fn ui_ready(state: State<'_, AppState>, stage: String) -> u64 {
     let ms = crate::PROCESS_START
         .get()
         .map(|start| start.elapsed().as_millis() as u64)
         .unwrap_or(0);
     tracing::info!(stage = %stage, ms = ms, "ui ready");
+    if stage == "window" {
+        if let Some(window) = state.app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }
     ms
 }
 

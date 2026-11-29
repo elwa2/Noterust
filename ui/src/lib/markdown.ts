@@ -34,6 +34,10 @@ export interface ImageOptions {
 const IMAGE_RE = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)(?:\{([^}]*)\})?/g;
 const ATTACHMENT_PREFIX = "noteimg://";
 
+/* A whole line that is nothing but a picture. It stands on its own instead of
+   sitting inside a paragraph, where the text that follows would overlap it. */
+const IMAGE_ONLY_RE = /^\s*!\[[^\]]*\]\([^)\s]+\)(?:\{[^}]*\})?\s*$/;
+
 /* The trash glyph used by both delete buttons, drawn in-house like the rest
    of the app icons so it stays crisp in both themes. */
 const TRASH_ICON =
@@ -129,6 +133,7 @@ const isTableStart = (line: string, next: string | undefined): boolean =>
   line.includes("|") && !!next && /^\s*\|?[\s:-]*-[\s|:-]*\|?\s*$/.test(next) && next.includes("-");
 
 const isBlockStart = (line: string, next?: string): boolean =>
+  IMAGE_ONLY_RE.test(line) ||
   /^\s*$/.test(line) ||
   /^```/.test(line) ||
   /^#{1,6}\s/.test(line) ||
@@ -370,6 +375,14 @@ export function renderMarkdown(
       }
       const tag = ordered ? "ol" : "ul";
       out.push(`<${tag}>${items.join("")}</${tag}>`);
+      continue;
+    }
+
+    // A picture on its own line is a block of its own: inside a paragraph the
+    // following text would be laid out over it and steal its buttons.
+    if (IMAGE_ONLY_RE.test(line)) {
+      out.push(inline(line.trim()));
+      i += 1;
       continue;
     }
 

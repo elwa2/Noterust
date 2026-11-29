@@ -24,6 +24,7 @@
   } from "../lib/markdown";
   import type { RemovedImage } from "../lib/markdown";
   import { htmlToMarkdown } from "../lib/htmlToMarkdown";
+  import { loneUrl, markdownLink } from "../lib/links";
   import { previewFrameUrl } from "../lib/preview";
   import { editorCommand } from "../lib/bus";
   import type { EditorCommand } from "../lib/bus";
@@ -70,6 +71,16 @@
   let formatOpen = false;
   /** Rendered Markdown preview instead of the raw textarea. */
   const PREVIEW_KEY = "noterust.preview";
+  /** The formatting toolbar can be opened or closed; the choice is remembered. */
+  const FORMAT_BAR_KEY = "noterust.formatbar";
+  let formatBar = readFormatBar();
+  let emojiOpen = false;
+  /** Emojis offered by the toolbar's emoji button. */
+  const EMOJIS = [
+    "😀", "😄", "😉", "😍", "🤔", "👍", "👌", "🙏",
+    "🔥", "✅", "❌", "⚠️", "💡", "📌", "⭐", "❤️",
+    "📷", "🎉", "🚀", "📝", "⏰", "💰", "🔗", "📎",
+  ];
   /** The app opens in the mode the last session was left in. */
   let preview = readPreviewChoice();
   /** Rendered preview HTML; refreshed only when the user is not editing it. */
@@ -79,6 +90,12 @@
   let colorOpen = false;
   /** Pasted images, loaded from disk as `data:` URLs for the preview. */
   let imageAssets: Record<string, string> = {};
+  /** The manual title field is hidden by default; it is shown on demand. */
+  let titleOpen = false;
+  let titleInput: HTMLInputElement | null = null;
+  /** True for the single paste that follows Ctrl+Shift+V: it keeps bare text. */
+  let plainPaste = false;
+  let plainPasteTimer: ReturnType<typeof setTimeout> | undefined;
   const loadingImages = new Set<string>();
   let readerEl: HTMLElement | null = null;
   /** Image the user picked in the preview; the Delete key removes it. */
@@ -564,7 +581,11 @@
 
   function insertLinePrefix(prefix: string) {
     const element = textarea;
-    if (!element) return;
+    if (!element) {
+      // In the rendered preview the marker is typed at the caret instead.
+      typeIntoReader(prefix);
+      return;
+    }
     const start = element.selectionStart ?? 0;
     const lineStart = content.lastIndexOf("\n", start - 1) + 1;
     content = content.slice(0, lineStart) + prefix + content.slice(lineStart);
@@ -784,15 +805,18 @@
     try {
       const base64 = (await readFileAsBase64(image)).split(",")[1] ?? "";
       const name = await api.saveAttachment(base64, ext);
-      const markdown = `\n![صورة](noteimg://${name})\n`;
+      const markdown = `![صورة](noteimg://${name})`;
       if (at === "textarea") {
-        insertText(markdown);
-      } else if (readerEl) {
-        readerEl.focus();
-        document.execCommand("insertText", false, markdown);
-        readerEditing = false;
-        previewHtml = renderMarkdown(content, imageAssets);
-        void tick().then(refreshReader);
+        insertText(`\n${markdown}\n`);
+      } else {
+        // The file is loaded before the picture is placed, so the preview shows
+        // it straight away instead of an empty frame.
+        try {
+          imageAssets = { ...imageAssets, [name]: await api.readAttachment(name) };
+        } catch {
+          imageAssets = { ...imageAssets, [name]: "" };
+        }
+        insertMarkdownInReader(markdown);
       }
       store.toast("أُضيفت الصورة");
     } catch (error) {
@@ -820,9 +844,53 @@
     markDirty();
   }
 
+  /**
+   * Puts Markdown at the caret of the editable preview. Typing it in directly
+   * would come back escaped (`\[`, `\]`), so a plain marker goes in first and
+   * is swapped for the real Markdown once the preview wrote itself back.
+   */
+  function insertMarkdownInReader(markdown: string) {
+    if (!readerEl) return;
+    const marker = `NRMD${Date.now().toString(36).toUpperCase()}END`;
+    readerEl.focus();
+    document.execCommand("insertText", false, marker);
+    onReaderInput();
+    if (content.includes(marker)) {
+      content = content.replace(marker, markdown);
+    } else {
+      // No caret inside the preview: the text goes after the last line.
+      const base = content.replace(/\s+$/, "");
+      content = `${base}${base ? "\n\n" : ""}${markdown}`;
+    }
+    markDirty();
+    refreshPreview();
+  }
+
+  /** Ctrl+Shift+V marks the paste that follows as plain, so it keeps the URL. */
+  function onPasteShortcut(event: KeyboardEvent) {
+    if (!(event.ctrlKey || event.metaKey) || !event.shiftKey) return;
+    if (event.key.toLowerCase() !== "v") return;
+    plainPaste = true;
+    clearTimeout(plainPasteTimer);
+    plainPasteTimer = setTimeout(() => (plainPaste = false), 500);
+  }
+
+  /** Reads and resets the plain-paste mark for one paste event. */
+  function takePlainPaste(): boolean {
+    const plain = plainPaste;
+    plainPaste = false;
+    clearTimeout(plainPasteTimer);
+    return plain;
+  }
+
   onMount(() => {
     window.addEventListener("noterust:attach-image", onAttachedImage);
-    return () => window.removeEventListener("noterust:attach-image", onAttachedImage);
+    window.addEventListener("keydown", onPasteShortcut, true);
+    return () => {
+      window.removeEventListener("noterust:attach-image", onAttachedImage);
+      window.removeEventListener("keydown", onPasteShortcut, true);
+      clearTimeout(plainPasteTimer);
+    };
   });
 
   function clipboardImage(event: ClipboardEvent): File | undefined {
@@ -834,27 +902,52 @@
       .find((file): file is File => !!file);
   }
 
-  /** Image files in the clipboard are saved to disk and linked in the note. */
+  /**
+   * Images are saved and linked; a pasted link keeps the site's name
+   * (`[gmxios](https://…)`). Ctrl+Shift+V keeps the bare text instead.
+   */
   async function onTextareaPaste(event: ClipboardEvent) {
     if (trashed || note?.isLocked) return;
+    const plain = takePlainPaste();
     const image = clipboardImage(event);
-    if (!image) return;
+    if (image) {
+      event.preventDefault();
+      await attachImage(image, "textarea");
+      return;
+    }
+    // A plain paste is exactly what the browser does by itself.
+    if (plain) return;
+    const data = event.clipboardData;
+    if (!data) return;
+    const url = loneUrl(data.getData("text/plain") ?? "");
+    if (!url) return;
     event.preventDefault();
-    await attachImage(image, "textarea");
+    insertText(markdownLink(url, data.getData("text/html")));
   }
 
-  /** Inside the preview, images are attached and text is pasted as plain text. */
+  /** Inside the preview, images and links are placed, text pastes as plain. */
   async function onReaderPaste(event: ClipboardEvent) {
     if (trashed || lockedView) return;
+    const plain = takePlainPaste();
     const image = clipboardImage(event);
     if (image) {
       event.preventDefault();
       await attachImage(image, "reader");
       return;
     }
-    const text = event.clipboardData?.getData("text/plain");
-    if (text === undefined) return;
+    const data = event.clipboardData;
+    if (!data) return;
+    const text = data.getData("text/plain") ?? "";
     event.preventDefault();
+    if (plain) {
+      document.execCommand("insertText", false, text);
+      return;
+    }
+    const url = loneUrl(text);
+    if (url) {
+      insertMarkdownInReader(markdownLink(url, data.getData("text/html")));
+      return;
+    }
     document.execCommand("insertText", false, text);
   }
 
@@ -1000,7 +1093,21 @@
     }
     content = setImageOptions(content, index, { width: nextWidth, rotation: nextRotation });
     markDirty();
-    refreshPreview();
+    // The picture is redrawn in place. Re-rendering the whole preview would
+    // rebuild the tool bar under the pointer, so the next click would miss it
+    // and the layout would jump on every press.
+    readerEditing = true;
+    figure.dataset.w = String(nextWidth);
+    figure.dataset.r = String(nextRotation);
+    const picture = figure.querySelector<HTMLImageElement>(".md-image-frame img");
+    if (picture) {
+      picture.style.width = nextWidth > 0 ? `${nextWidth}px` : "";
+      picture.style.transform = nextRotation !== 0 ? `rotate(${nextRotation}deg)` : "";
+    }
+    const zoomLabel = figure.querySelector<HTMLElement>(".md-image-zoom");
+    if (zoomLabel) zoomLabel.textContent = nextWidth > 0 ? `${nextWidth}px` : "100%";
+    layoutImages();
+    void tick().then(refreshReader);
   }
 
   /** Index of the image a preview element belongs to, or -1. */
@@ -1424,6 +1531,7 @@
     moreOpen = false;
     formatOpen = false;
     colorOpen = false;
+    emojiOpen = false;
   }
 
   /** True when the last session ended in the rendered preview. */
@@ -1441,6 +1549,73 @@
     } catch {
       /* storage is optional */
     }
+  }
+
+  /** Shows or hides the title field; the tab still shows the note's name. */
+  async function toggleTitle() {
+    titleOpen = !titleOpen;
+    if (!titleOpen) return;
+    await tick();
+    titleInput?.focus();
+    titleInput?.select();
+  }
+
+  function readFormatBar(): boolean {
+    try {
+      return localStorage.getItem(FORMAT_BAR_KEY) !== "0";
+    } catch {
+      return true;
+    }
+  }
+
+  function toggleFormatBar() {
+    formatBar = !formatBar;
+    try {
+      localStorage.setItem(FORMAT_BAR_KEY, formatBar ? "1" : "0");
+    } catch {
+      /* storage is optional */
+    }
+  }
+
+  /** Inserts Markdown in whichever editor pane is showing. */
+  function insertBlock(markdown: string) {
+    if (textarea) insertText(markdown);
+    else insertMarkdownInReader(markdown);
+  }
+
+  /** `[النص](https://…)` with the address selected, ready to be typed over. */
+  function insertLink() {
+    const element = textarea;
+    const selected = window.getSelection()?.toString().replace(/\n+/g, " ") ?? "";
+    const address = "https://";
+    if (!element) {
+      insertMarkdownInReader(`[${selected.trim() || "رابط"}](${address})`);
+      return;
+    }
+    const start = element.selectionStart ?? 0;
+    const end = element.selectionEnd ?? start;
+    const label = (content.slice(start, end) || selected).trim() || "رابط";
+    const markdown = `[${label}](${address})`;
+    content = content.slice(0, start) + markdown + content.slice(end);
+    markDirty();
+    const addressStart = start + label.length + 3;
+    void tick().then(() => {
+      element.focus();
+      element.setSelectionRange(addressStart, addressStart + address.length);
+    });
+  }
+
+  /** A ready-to-fill Markdown table. */
+  function insertTable() {
+    const table = "| عمود ١ | عمود ٢ | عمود ٣ |\n| --- | --- | --- |\n|  |  |  |\n";
+    insertBlock(table);
+    store.toast("أُدرج جدول — اكتب داخل الخلايا");
+  }
+
+  /** A fenced code block with the caret on its empty line. */
+  function insertCodeBlock() {
+    if (textarea) insertText("```\n\n```", -4);
+    else insertBlock("```\n\n```\n");
   }
 
   function togglePreview() {
@@ -1530,6 +1705,13 @@
         class="icon-btn"
         title="قائمة تحقق"
         on:click={() => insertLinePrefix("- [ ] ")}><Icon name="checklist" /></button
+      >
+      <button
+        class="icon-btn format-toggle"
+        class:active={formatBar}
+        aria-pressed={formatBar}
+        title={formatBar ? "إغلاق أدوات تنسيق النص" : "فتح أدوات تنسيق النص"}
+        on:click={toggleFormatBar}>T</button
       >
       <div class="menu-wrap" on:click|stopPropagation>
         <button class="icon-btn" class:active={formatOpen} title="تنسيق النص" on:click={() => (formatOpen = !formatOpen)}>Aa</button>
@@ -1628,6 +1810,69 @@
       </div>
     </div>
 
+    {#if formatBar && !lockedView && !htmlPreview}
+      <div
+        class="format-bar"
+        role="toolbar"
+        aria-label="أدوات تنسيق النص"
+        on:mousedown|preventDefault
+      >
+        <div class="fb-group" aria-label="نمط النص">
+          <button class="fb bold" title="عريض" on:click={() => wrapSelection("**")}>B</button>
+          <button class="fb italic" title="مائل" on:click={() => wrapSelection("_")}>I</button>
+          <button class="fb strike" title="يتوسطه خط" on:click={() => wrapSelection("~~")}>S</button>
+          <button class="fb mono" title="كود داخل السطر" on:click={() => wrapSelection("`")}>
+            &lt;/&gt;
+          </button>
+        </div>
+
+        <span class="fb-sep"></span>
+
+        <div class="fb-group" aria-label="العناوين">
+          <button class="fb" title="عنوان ١" on:click={() => insertLinePrefix("# ")}>H1</button>
+          <button class="fb" title="عنوان ٢" on:click={() => insertLinePrefix("## ")}>H2</button>
+          <button class="fb" title="عنوان ٣" on:click={() => insertLinePrefix("### ")}>H3</button>
+        </div>
+
+        <span class="fb-sep"></span>
+
+        <div class="fb-group" aria-label="القوائم">
+          <button class="fb" title="قائمة نقطية" on:click={() => insertLinePrefix("- ")}>•</button>
+          <button class="fb" title="قائمة مرقمة" on:click={() => insertLinePrefix("1. ")}>1.</button>
+          <button class="fb" title="قائمة تحقق" on:click={() => insertLinePrefix("- [ ] ")}>☑</button>
+          <button class="fb" title="اقتباس" on:click={() => insertLinePrefix("> ")}>❝</button>
+        </div>
+
+        <span class="fb-sep"></span>
+
+        <div class="fb-group" aria-label="إدراج">
+          <button class="fb" title="رابط" on:click={insertLink}>🔗</button>
+          <button class="fb" title="جدول" on:click={insertTable}>▦</button>
+          <button class="fb" title="كتلة كود" on:click={insertCodeBlock}>⌨</button>
+          <button class="fb" title="فاصل أفقي" on:click={() => insertBlock("---\n")}>―</button>
+          <button class="fb" title="التاريخ والوقت" on:click={insertDate}>🕒</button>
+          <div class="menu-wrap" on:click|stopPropagation>
+            <button class="fb" title="إيموجي" on:click={() => (emojiOpen = !emojiOpen)}>😀</button>
+            {#if emojiOpen}
+              <div class="popover emojis">
+                {#each EMOJIS as emoji (emoji)}
+                  <button
+                    on:click={() => {
+                      insertBlock(emoji);
+                      emojiOpen = false;
+                    }}>{emoji}</button
+                  >
+                {/each}
+              </div>
+            {/if}
+          </div>
+        </div>
+
+        <span class="spacer"></span>
+        <button class="fb" title="إغلاق أدوات التنسيق" on:click={toggleFormatBar}>✕</button>
+      </div>
+    {/if}
+
     {#if lockedView}
       <div class="locked">
         <div class="lock-card">
@@ -1647,22 +1892,38 @@
         </div>
       </div>
     {:else}
-      <div class="head">
-        <input
-          class="title-input"
-          value={note.title}
-          placeholder="بدون عنوان"
-          on:change={(event) => updateTitle((event.currentTarget as HTMLInputElement).value)}
-          on:keydown={(event) => {
-            if (event.key === "Enter") (event.currentTarget as HTMLInputElement).blur();
-          }}
-        />
+      <div class="head" class:compact-head={!titleOpen}>
+        {#if titleOpen}
+          <input
+            class="title-input"
+            bind:this={titleInput}
+            value={note.title}
+            placeholder="بدون عنوان"
+            on:change={(event) => updateTitle((event.currentTarget as HTMLInputElement).value)}
+            on:keydown={(event) => {
+              if (event.key === "Enter") (event.currentTarget as HTMLInputElement).blur();
+              if (event.key === "Escape") {
+                // Closes the field only, never the whole view.
+                event.stopPropagation();
+                titleOpen = false;
+              }
+            }}
+          />
+        {/if}
         <div class="meta">
           <span>{arabicDateTime(note.updatedAt)}</span>
           {#if note.sourcePath}
             <span class="path" title={note.sourcePath}>📄 {note.sourcePath}</span>
           {/if}
           <span class="spacer"></span>
+          <button
+            class="chip"
+            class:on={titleOpen}
+            on:click={toggleTitle}
+            title={titleOpen ? "إخفاء عنوان الملاحظة" : "كتابة عنوان للملاحظة (اختياري)"}
+          >
+            {titleOpen ? "إخفاء العنوان" : "عنوان"}
+          </button>
           <button class="chip" on:click={cycleDirection} title="تبديل اتجاه النص">
             {note.direction === "ltr" ? "LTR" : note.direction === "rtl" ? "RTL" : "اتجاه تلقائي"}
           </button>
@@ -1986,6 +2247,90 @@
     gap: 6px;
   }
 
+  /* ---- أدوات تنسيق النص ---- */
+  .format-toggle {
+    font-weight: 700;
+    font-size: 0.92em;
+  }
+
+  .format-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 2px;
+    padding: 5px 10px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-raised);
+  }
+
+  .fb-group {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .fb-sep {
+    width: 1px;
+    height: 18px;
+    background: var(--border);
+    margin: 0 6px;
+  }
+
+  .fb {
+    min-width: 28px;
+    height: 26px;
+    padding: 0 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 6px;
+    color: var(--text-muted);
+    font-size: 0.85em;
+    line-height: 1;
+  }
+
+  .fb:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .fb.bold {
+    font-weight: 700;
+  }
+
+  .fb.italic {
+    font-style: italic;
+    font-family: Georgia, serif;
+  }
+
+  .fb.strike {
+    text-decoration: line-through;
+  }
+
+  .fb.mono {
+    font-family: ui-monospace, "Cascadia Code", monospace;
+    font-size: 0.76em;
+  }
+
+  .format-bar .popover.emojis {
+    top: 32px;
+    inset-inline-start: 0;
+    inset-inline-end: auto;
+    flex-direction: row;
+    flex-wrap: wrap;
+    width: 214px;
+    gap: 2px;
+  }
+
+  .format-bar .popover.emojis button {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+    font-size: 1.05em;
+  }
+
   .swatch {
     width: 26px;
     height: 26px;
@@ -2003,18 +2348,23 @@
   }
 
   .head {
-    padding: 12px 20px 10px;
+    padding: 10px 20px 8px;
     border-bottom: 1px solid var(--border);
     display: flex;
     flex-direction: column;
     gap: 4px;
   }
 
+  /* The title field is hidden by default, so the note starts one row higher. */
+  .head.compact-head {
+    padding: 6px 20px 6px;
+  }
+
   .title-input {
     border: none;
     background: none;
     padding: 0;
-    font-size: 1.22em;
+    font-size: 1.02em;
     font-weight: 700;
     color: var(--text);
   }
@@ -2244,6 +2594,9 @@
     justify-content: center;
     max-width: 100%;
     position: relative;
+    /* The picture paints above text that wraps around it, so its buttons and
+       the bar under it always receive the pointer. */
+    z-index: 1;
   }
 
   /* An explicit zoom width may exceed the pane; the reader scrolls sideways. */
@@ -2261,22 +2614,21 @@
     background: var(--bg-hover);
   }
 
+  /* The controls stay fully visible and above everything else: a translucent
+     bar that fades with hover is unusable when text overlaps the picture. */
   .reader :global(.md-image-tools) {
+    position: relative;
+    z-index: 2;
     display: flex;
     align-items: center;
     gap: 2px;
-    padding: 2px 6px;
-    border: 1px solid var(--border);
+    padding: 3px 7px;
+    border: 1px solid var(--border-strong);
     border-radius: 999px;
-    background: var(--bg-hover);
-    font-size: 0.74em;
-    color: var(--text-faint);
-    opacity: 0.7;
-    transition: opacity 0.15s ease;
-  }
-
-  .reader :global(.md-image):hover :global(.md-image-tools) {
-    opacity: 1;
+    background: var(--bg-raised);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+    font-size: 0.8em;
+    color: var(--text-muted);
   }
 
   .reader :global(.md-image-tools button) {
@@ -2284,11 +2636,15 @@
     border: 0;
     color: var(--text-muted, var(--text-faint));
     cursor: pointer;
-    padding: 1px 7px;
+    padding: 2px 8px;
     border-radius: 999px;
     font-family: inherit;
     font-size: 1em;
     line-height: 1.7;
+  }
+
+  .reader :global(.md-image-tools button:focus-visible) {
+    outline: 1px solid var(--accent);
   }
 
   .reader :global(.md-image-tools button:hover) {

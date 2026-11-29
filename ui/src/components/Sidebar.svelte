@@ -177,6 +177,12 @@
           <span class="label">معمل HTML</span>
         </button>
       {/if}
+      {#if visible("code")}
+        <button class="item" title="معمل الكود" class:active={$view === "code"} on:click={() => store.setView("code")}>
+          <span class="icon"><Icon name="prompt" /></span>
+          <span class="label">معمل الكود</span>
+        </button>
+      {/if}
       {#if visible("calculator")}
         <button
           class="item"

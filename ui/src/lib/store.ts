@@ -9,6 +9,7 @@ export type View =
   | "snippets"
   | "board"
   | "html"
+  | "code"
   | "settings"
   | "trash";
 
@@ -239,6 +240,7 @@ export function restoreView(saved: string | undefined | null) {
     "snippets",
     "board",
     "html",
+    "code",
     "settings",
     "trash",
   ];

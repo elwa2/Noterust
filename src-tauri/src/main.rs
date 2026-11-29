@@ -72,6 +72,9 @@ fn spawn_daily_backup(paths: &Paths) {
     let spawned = std::thread::Builder::new()
         .name("daily-backup".to_string())
         .spawn(move || {
+            // Let the window and its first notes load before this second
+            // connection starts competing for the disk.
+            std::thread::sleep(std::time::Duration::from_millis(2500));
             let Ok(db) = noterust_db::Db::open(&db_path) else {
                 tracing::warn!("daily backup skipped: the database could not be opened");
                 return;
@@ -96,6 +99,8 @@ fn spawn_trash_purge(paths: &Paths) {
     let spawned = std::thread::Builder::new()
         .name("trash-purge".to_string())
         .spawn(move || {
+            // Startup belongs to the first queries; the purge can wait a moment.
+            std::thread::sleep(std::time::Duration::from_millis(4000));
             let Ok(db) = noterust_db::Db::open(&db_path) else {
                 tracing::warn!("trash purge skipped: the database could not be opened");
                 return;
@@ -181,7 +186,18 @@ fn main() {
                 Err(_) => tauri::http::Response::new(Vec::new()),
             }
         })
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        // Geometry only: visibility is the app's business now, so the plugin
+        // can never re-show the window before its first frame is painted.
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::SIZE
+                        | tauri_plugin_window_state::StateFlags::POSITION
+                        | tauri_plugin_window_state::StateFlags::MAXIMIZED
+                        | tauri_plugin_window_state::StateFlags::FULLSCREEN,
+                )
+                .build(),
+        )
         // Signed updates from the GitHub releases feed (see tauri.conf.json).
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -223,6 +239,24 @@ fn main() {
                 html_preview: Arc::new(Mutex::new(String::new())),
             };
             app.manage(state);
+
+            // Safety net: the window starts hidden and the frontend reveals it
+            // on its first paint. If that never arrives (a broken bundle, for
+            // example), the window must still appear instead of the app
+            // looking dead.
+            {
+                let handle = app.handle().clone();
+                let _ = std::thread::Builder::new()
+                    .name("reveal-fallback".to_string())
+                    .spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(2500));
+                        if let Some(window) = handle.get_webview_window("main") {
+                            if !window.is_visible().unwrap_or(true) {
+                                let _ = window.show();
+                            }
+                        }
+                    });
+            }
 
             // Registering in the "Open with" list writes a few registry keys;
             // it touches nothing in the window, so it runs off the main thread.

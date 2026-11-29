@@ -13,10 +13,133 @@
         background: #1e1e1e;
         color-scheme: dark;
       }
+
+      #app {
+        height: 100vh;
+      }
+
+      /* Startup skeleton: the window stays hidden until the first frame is
+         painted, and this is what that frame shows — the app's own chrome,
+         never an empty black rectangle. */
+      #boot {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        background: #1e1e1e;
+        color: #9a968f;
+        font-family: "Cairo", "Segoe UI", "Noto Naskh Arabic", system-ui, sans-serif;
+        font-size: 13px;
+      }
+
+      .boot-bar {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        height: 36px;
+        padding: 0 12px;
+        border-bottom: 1px solid #383838;
+        background: #252525;
+      }
+
+      .boot-logo {
+        width: 22px;
+        height: 22px;
+        border-radius: 6px;
+        background: #e8b830;
+        color: #1e1e1e;
+        font-size: 12px;
+        font-weight: 700;
+        display: grid;
+        place-items: center;
+      }
+
+      .boot-body {
+        flex: 1;
+        display: flex;
+        min-height: 0;
+      }
+
+      .boot-pane {
+        border-inline-end: 1px solid #383838;
+        background: #252525;
+      }
+
+      .boot-side {
+        width: 246px;
+      }
+
+      .boot-list {
+        width: 322px;
+        background: #1e1e1e;
+      }
+
+      .boot-editor {
+        flex: 1;
+        display: grid;
+        place-items: center;
+        background: #1e1e1e;
+        font-size: 12px;
+      }
+
+      .boot-lines {
+        padding: 14px 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .boot-lines i {
+        display: block;
+        height: 9px;
+        border-radius: 4px;
+        background: #2d2d2d;
+        animation: boot-pulse 1.1s ease-in-out infinite;
+      }
+
+      .boot-lines i:nth-child(2n) {
+        width: 72%;
+      }
+
+      .boot-lines i:nth-child(3n) {
+        width: 54%;
+      }
+
+      @keyframes boot-pulse {
+        0%,
+        100% {
+          opacity: 0.45;
+        }
+        50% {
+          opacity: 0.9;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .boot-lines i {
+          animation: none;
+          opacity: 0.7;
+        }
+      }
     </style>
   </head>
   <body>
     <div id="app"></div>
+    <div id="boot" aria-hidden="true">
+      <div class="boot-bar">
+        <span class="boot-logo">N</span>
+        <span>NoteRust</span>
+      </div>
+      <div class="boot-body">
+        <div class="boot-pane boot-side">
+          <div class="boot-lines"><i></i><i></i><i></i><i></i><i></i></div>
+        </div>
+        <div class="boot-pane boot-list">
+          <div class="boot-lines"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        </div>
+        <div class="boot-editor">جارٍ الفتح…</div>
+      </div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

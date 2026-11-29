@@ -120,13 +120,46 @@ fn strip_block_marker(line: &str) -> &str {
     without_bullet.trim()
 }
 
+/// A line that holds nothing but an image reference — `![alt](noteimg://…)`,
+/// optionally followed by its `{w=… r=…}` options.
+fn is_image_only(line: &str) -> bool {
+    let mut text = line.trim();
+    if text.ends_with('}') {
+        if let Some(start) = text.rfind('{') {
+            text = text[..start].trim_end();
+        }
+    }
+    text.starts_with("![") && text.contains("](") && text.ends_with(')')
+}
+
+/// The text of a line that holds nothing but one Markdown link, so a pasted
+/// link is titled by the site's name instead of by `[name](https://…)`.
+fn link_label(line: &str) -> Option<&str> {
+    let text = line.trim();
+    let rest = text.strip_prefix('[')?;
+    if !text.ends_with(')') {
+        return None;
+    }
+    let close = rest.find("](")?;
+    let label = rest[..close].trim();
+    let target = rest[close + 2..rest.len().saturating_sub(1)].trim();
+    if label.is_empty() || target.is_empty() || label.contains('[') {
+        return None;
+    }
+    Some(label)
+}
+
 /// Derives a note title from the first meaningful line.
 pub fn derive_title(content: &str) -> String {
     for line in content.lines() {
         let candidate = strip_block_marker(line);
-        if !candidate.is_empty() && candidate != "---" {
-            return truncate_chars(candidate, 120);
+        // A pasted picture is not a title: the Markdown reference next to it
+        // would otherwise show up as the note's name.
+        if candidate.is_empty() || candidate == "---" || is_image_only(candidate) {
+            continue;
         }
+        let title = link_label(candidate).unwrap_or(candidate);
+        return truncate_chars(title, 120);
     }
     String::new()
 }
@@ -144,7 +177,7 @@ pub fn preview(content: &str) -> String {
             continue;
         }
         let candidate = strip_block_marker(line);
-        if candidate.is_empty() || candidate == "---" {
+        if candidate.is_empty() || candidate == "---" || is_image_only(candidate) {
             continue;
         }
         if !out.is_empty() {

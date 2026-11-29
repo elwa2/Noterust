@@ -1,7 +1,7 @@
 <script lang="ts">
   import {
     NOTE_VALS,
-    breakdownNotes,
+    breakdownPlans,
     bundleTotal,
     formatCount,
     formatMoney,
@@ -10,6 +10,7 @@
     parseCount,
     parseMoney,
   } from "../lib/money";
+  import type { BreakdownPlan } from "../lib/money";
 
   /** Typed bundle counts, in `NOTE_VALS` order — one رابطة = 5 باكوهات. */
   let bundleCounts: string[] = [];
@@ -21,6 +22,12 @@
   let change = "";
   /** The amount to break down into banknotes. */
   let amount = "";
+  /** Denominations the user actually has right now. */
+  let allowed: number[] = [...NOTE_VALS];
+  /** Breakdown plans of the last press of «فك الورق». */
+  let plans: BreakdownPlan[] = [];
+  /** The amount those plans were computed for. */
+  let plansFor = "";
 
   $: rows = NOTE_VALS.map((value, index) => {
     const bundles = parseCount(bundleCounts[index] ?? "");
@@ -47,8 +54,7 @@
   $: notesTotalSum = rows.reduce((sum, row) => sum + row.noteValue, 0);
 
   $: target = parseMoney(amount);
-  $: breakdown = target > 0 ? breakdownNotes(target) : null;
-  $: brokenTotal = breakdown ? breakdown.rows.reduce((sum, row) => sum + row.subtotal, 0) : 0;
+  $: showPlans = plans.length > 0 && plansFor === amount;
 
   /**
    * Enter moves to the cell right below the current one, exactly like a
@@ -75,6 +81,20 @@
   /** Moves the counted total into the breakdown field. */
   function useCountedTotal() {
     amount = String(countedTotal);
+  }
+
+  /** Turns a denomination on or off in the «الفئات المتاحة» picker. */
+  function toggleAllowed(value: number) {
+    allowed = allowed.includes(value)
+      ? allowed.filter((entry) => entry !== value)
+      : [...allowed, value].sort((a, b) => b - a);
+    plans = [];
+  }
+
+  /** Computes every distinct way to break the amount with the available notes. */
+  function breakNotes() {
+    plans = breakdownPlans(target, allowed);
+    plansFor = amount;
   }
 </script>
 
@@ -206,41 +226,96 @@
       </button>
     </div>
 
-    {#if breakdown && breakdown.rows.length > 0}
-      <table class="money-table">
-        <thead>
-          <tr>
-            <th>الفئة</th>
-            <th>العدد</th>
-            <th>المجموع</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each breakdown.rows as row}
-            <tr>
-              <td class="value">{row.value}</td>
-              <td class="value" dir="ltr">{formatCount(row.count)}</td>
-              <td class="value" dir="ltr">{formatMoney(row.subtotal)}</td>
-            </tr>
-          {/each}
-        </tbody>
-        <tfoot>
-          <tr>
-            <td>الإجمالي</td>
-            <td></td>
-            <td class="value total" dir="ltr">{formatMoney(brokenTotal)}</td>
-          </tr>
-        </tfoot>
-      </table>
-      <p class="faint" class:bad={breakdown.left > 0}>
-        {#if breakdown.left > 0}
-          الجزء الصغير غير قابل للفك بالأوراق: {formatMoney(breakdown.left)}
-        {:else}
-          تم فك {formatMoney(target)} جنيه بالكامل.
-        {/if}
-      </p>
-    {:else if target > 0}
-      <p class="faint">المبلغ أقل من قيمة أصغر فئة.</p>
+    <p class="faint">
+      علّم الفئات المتاحة معاك بجد، وبعدين اضغط «فك الورق» — هتلاقي أكتر من طريقة للفك، كل واحدة بأقل ورق
+      أو بفئات مختلفة.
+    </p>
+    <div class="chips" role="group" aria-label="الفئات المتاحة معايا">
+      {#each NOTE_VALS as value (value)}
+        <button
+          type="button"
+          class="chip"
+          class:on={allowed.includes(value)}
+          aria-pressed={allowed.includes(value)}
+          title="الفئة {value}"
+          on:click={() => toggleAllowed(value)}
+        >
+          {value}
+        </button>
+      {/each}
+      <button
+        type="button"
+        class="chip reset"
+        disabled={allowed.length === NOTE_VALS.length}
+        on:click={() => {
+          allowed = [...NOTE_VALS];
+          plans = [];
+        }}
+      >
+        كل الفئات
+      </button>
+    </div>
+
+    <div class="row">
+      <button
+        class="btn primary"
+        on:click={breakNotes}
+        disabled={target <= 0 || allowed.length === 0}
+      >
+        فك الورق
+      </button>
+      {#if showPlans}
+        <span class="faint">
+          {plans.length} طريقة متاحة — إجمالي {formatMoney(target)} جنيه.
+        </span>
+      {/if}
+    </div>
+
+    {#if showPlans}
+      <div class="plans">
+        {#each plans as plan (plan.key)}
+          <article class="plan">
+            <header>
+              <strong>{plan.label}</strong>
+              <span class="faint">{plan.hint}</span>
+            </header>
+            <table class="money-table">
+              <thead>
+                <tr>
+                  <th>الفئة</th>
+                  <th>العدد</th>
+                  <th>المجموع</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each plan.rows as row (row.value)}
+                  <tr>
+                    <td class="value">{row.value}</td>
+                    <td class="value" dir="ltr">{formatCount(row.count)}</td>
+                    <td class="value" dir="ltr">{formatMoney(row.subtotal)}</td>
+                  </tr>
+                {/each}
+              </tbody>
+              <tfoot>
+                <tr>
+                  <td>الإجمالي</td>
+                  <td class="value" dir="ltr">{formatCount(plan.count)} ورقة</td>
+                  <td class="value total" dir="ltr">{formatMoney(plan.total)}</td>
+                </tr>
+              </tfoot>
+            </table>
+            {#if plan.left > 0}
+              <p class="faint bad">مش بيتفك بالأوراق: {formatMoney(plan.left)}</p>
+            {:else}
+              <p class="faint">تم فك المبلغ بالكامل.</p>
+            {/if}
+          </article>
+        {/each}
+      </div>
+    {:else if target > 0 && allowed.length === 0}
+      <p class="faint bad">علّم فئة واحدة على الأقل من الفئات المتاحة.</p>
+    {:else if target > 0 && plansFor === amount}
+      <p class="faint">المبلغ أصغر من قيمة أصغر فئة متاحة.</p>
     {/if}
   </section>
 </div>
@@ -339,5 +414,75 @@
   .money-table .total {
     color: var(--accent);
     font-weight: 700;
+  }
+
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+
+  .chip {
+    min-width: 46px;
+    padding: 5px 10px;
+    font: inherit;
+    font-size: 0.82em;
+    color: var(--text-faint);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+  }
+
+  .chip.on {
+    color: var(--accent);
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    font-weight: 700;
+  }
+
+  .chip.reset {
+    margin-inline-start: auto;
+    border-style: dashed;
+  }
+
+  .chip:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .plans {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+    margin-top: 4px;
+  }
+
+  .plan {
+    padding: 10px 12px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+  }
+
+  .plan header {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-bottom: 6px;
+  }
+
+  .plan header .faint {
+    margin: 0;
+  }
+
+  .plan .faint {
+    margin: 6px 0 0;
+  }
+
+  .plan .faint.bad {
+    color: var(--danger, #e5484d);
   }
 </style>
