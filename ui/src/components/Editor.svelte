@@ -45,6 +45,14 @@
   let dirty = false;
   let textarea: HTMLTextAreaElement | null = null;
 
+  /** Content snapshots behind Ctrl+Z / Ctrl+Y, oldest first. */
+  let undoStack: string[] = [];
+  let redoStack: string[] = [];
+  /** The text as of the last recorded undo step. */
+  let undoMark = "";
+  /** When the last edit happened, so one burst of typing is one undo step. */
+  let lastEditAt = 0;
+
   /** Session passwords for notes unlocked during this run. */
   let passwords: Record<number, string> = {};
 
@@ -223,6 +231,7 @@
       if (!password) {
         content = "";
         saveStatus.set("saved");
+        resetHistory();
         return;
       }
       try {
@@ -234,11 +243,13 @@
         unlockError = "تعذر فك القفل";
         store.toast(store.errorMessage(error), "error");
       }
+      resetHistory();
       return;
     }
     content = current.content;
     saveStatus.set("saved");
     dirty = false;
+    resetHistory();
     // An HTML file opens rendered; the source stays one click away.
     htmlPreview = isHtmlNote(current, content);
     if (htmlPreview) {
@@ -255,10 +266,101 @@
     return copy;
   }
 
-  function markDirty() {
+  function markDirty(typing = false) {
+    recordHistory(typing);
     dirty = true;
     saveStatus.set("unsaved");
     scheduleSave();
+  }
+
+  /** Remembers the text a change started from. Typing bursts collapse into one
+      undo step; a formatting button always starts a new one. */
+  function recordHistory(typing: boolean) {
+    if (content === undoMark) return;
+    const now = Date.now();
+    const sameBurst = typing && now - lastEditAt < 700 && undoStack.length > 0;
+    if (!sameBurst) {
+      undoStack.push(undoMark);
+      if (undoStack.length > 200) undoStack.shift();
+    }
+    undoMark = content;
+    lastEditAt = now;
+    redoStack = [];
+  }
+
+  /** A newly loaded note starts with a clean history. */
+  function resetHistory() {
+    undoStack = [];
+    redoStack = [];
+    undoMark = content;
+    lastEditAt = 0;
+  }
+
+  /** Puts one history snapshot back and keeps the shown editor in sync. */
+  function applyHistory(text: string) {
+    content = text;
+    undoMark = text;
+    lastEditAt = 0;
+    dirty = true;
+    saveStatus.set("unsaved");
+    scheduleSave();
+    if (preview) {
+      refreshPreview();
+      void tick().then(() => {
+        if (!readerEl) return;
+        readerEl.focus();
+        const selection = window.getSelection();
+        if (!selection) return;
+        const range = document.createRange();
+        range.selectNodeContents(readerEl);
+        range.collapse(false);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        readerEditing = true;
+      });
+      return;
+    }
+    const caret = Math.min(Math.max(textarea?.selectionStart ?? text.length, 0), text.length);
+    void tick().then(() => {
+      if (!textarea) return;
+      textarea.focus();
+      textarea.setSelectionRange(caret, caret);
+    });
+  }
+
+  function undoEdit() {
+    if (!note || trashed || lockedView) return;
+    const previous = undoStack.pop();
+    if (previous === undefined) return;
+    redoStack.push(content);
+    applyHistory(previous);
+  }
+
+  function redoEdit() {
+    if (!note || trashed || lockedView) return;
+    const next = redoStack.pop();
+    if (next === undefined) return;
+    undoStack.push(content);
+    applyHistory(next);
+  }
+
+  /** Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y, shared by both editor panes. */
+  function handleHistoryKeys(event: KeyboardEvent): boolean {
+    const ctrl = event.ctrlKey || event.metaKey;
+    if (!ctrl || event.altKey) return false;
+    const key = event.key.toLowerCase();
+    if (key === "z") {
+      event.preventDefault();
+      if (event.shiftKey) redoEdit();
+      else undoEdit();
+      return true;
+    }
+    if (key === "y") {
+      event.preventDefault();
+      redoEdit();
+      return true;
+    }
+    return false;
   }
 
   function scheduleSave() {
@@ -770,6 +872,7 @@
   }
 
   function onTextareaKeydown(event: KeyboardEvent) {
+    if (handleHistoryKeys(event)) return;
     if (slashOpen && ["ArrowDown", "ArrowUp", "Enter", "Escape"].includes(event.key)) {
       // Handled by SlashMenu's window listener.
       return;
@@ -787,7 +890,7 @@
   function onTextareaInput(event: Event) {
     if (trashed) return;
     content = (event.currentTarget as HTMLTextAreaElement).value;
-    markDirty();
+    markDirty(true);
     updateSlash();
   }
 
@@ -796,7 +899,7 @@
     if (trashed || lockedView || !readerEl) return;
     readerEditing = true;
     content = htmlToMarkdown(readerEl);
-    markDirty();
+    markDirty(true);
   }
 
   /** Saves a clipboard image and links it in the note. */
@@ -883,12 +986,26 @@
     return plain;
   }
 
+  /** Undo also works when the caret left the note (a toolbar button keeps the
+      focus), without touching other text fields such as search or tags. */
+  function onWindowHistoryKey(event: KeyboardEvent) {
+    const target = event.target as HTMLElement | null;
+    if (!target) return;
+    if (target === textarea || target.closest(".reader")) return;
+    if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable) {
+      return;
+    }
+    handleHistoryKeys(event);
+  }
+
   onMount(() => {
     window.addEventListener("noterust:attach-image", onAttachedImage);
     window.addEventListener("keydown", onPasteShortcut, true);
+    window.addEventListener("keydown", onWindowHistoryKey);
     return () => {
       window.removeEventListener("noterust:attach-image", onAttachedImage);
       window.removeEventListener("keydown", onPasteShortcut, true);
+      window.removeEventListener("keydown", onWindowHistoryKey);
       clearTimeout(plainPasteTimer);
     };
   });
@@ -1032,6 +1149,10 @@
     const target = event.target as HTMLElement;
     const button = target.closest<HTMLElement>("button[data-act]");
     if (!button) {
+      // A drag that selected text also ends with a click. That selection is
+      // what the user wants to copy, so releasing the mouse must keep it.
+      const highlight = window.getSelection();
+      if (highlight && !highlight.isCollapsed && highlight.toString().trim() !== "") return;
       const image = target.closest<HTMLElement>("img");
       const figure = image ? image.closest<HTMLElement>(".md-image") : null;
       // Clicking an image selects it; clicking anywhere else drops the selection.
@@ -1286,6 +1407,11 @@
 
   /** Delete removes the image that was clicked, without asking first. */
   function onReaderKeydown(event: KeyboardEvent) {
+    if (handleHistoryKeys(event)) return;
+    // Selected text belongs to the browser: Delete must remove that text, not
+    // the image that was clicked earlier.
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed && selection.toString().trim() !== "") return;
     if (event.key !== "Delete" || selectedImage === null) return;
     event.preventDefault();
     event.stopPropagation();
@@ -1441,6 +1567,7 @@
     try {
       const text = await api.reloadExternalFile(current.id);
       content = text;
+      resetHistory();
       loadedKey = `${current.id}:`;
       dirty = false;
       saveStatus.set("saved");

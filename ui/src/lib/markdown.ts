@@ -103,6 +103,16 @@ function imageMarkup(alt: string, src: string, source: string, options: ImageOpt
   );
 }
 
+/** Only addresses a browser can follow safely become links, so a note can
+    never smuggle a `javascript:` URL into the preview. */
+function safeHref(raw: string): string {
+  const url = raw.trim();
+  if (/^https?:\/\//i.test(url) || /^mailto:/i.test(url)) return url;
+  // A relative address, a fragment or a bare domain has no scheme to abuse.
+  if (url === "" || /^[^:]*$/.test(url)) return url;
+  return "";
+}
+
 function inline(text: string): string {
   const codes: string[] = [];
   let value = text.replace(/`([^`]+)`/g, (_match, code: string) => {
@@ -118,7 +128,12 @@ function inline(text: string): string {
   });
   value = value.replace(
     /\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g,
-    '<a href="$2" target="_blank" rel="noreferrer">$1</a>',
+    (_match, label: string, href: string) => {
+      const url = safeHref(href);
+      return url
+        ? `<a href="${url}" target="_blank" rel="noreferrer noopener">${label}</a>`
+        : label;
+    },
   );
   value = value.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   value = value.replace(/__([^_]+)__/g, "<strong>$1</strong>");

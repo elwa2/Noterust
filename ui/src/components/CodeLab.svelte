@@ -273,11 +273,17 @@ console.log(greeting("NoteRust"));`;
 </div>
 
 <style>
+  /* The app grid gives every main view the last three columns; without this
+     the lab would be placed in a zero-width column and overflow as a sliver. */
   .code-lab {
+    grid-column: 3 / -1;
+    grid-row: 1;
     display: flex;
     flex-direction: column;
     height: 100%;
+    min-width: 0;
     min-height: 0;
+    overflow: hidden;
     background: var(--bg);
   }
 
