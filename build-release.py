@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""NoteRust — بناء تلقائي على GitHub Actions وتنزيل الـ exe.
+"""NoteRust — إصدار جديد كامل + بناء على GitHub Actions + تنزيل الـ exe.
 
-الخطوات اللي بيعملها بأمر واحد:
-  1) يعمل commit لكل التعديلات ويعمل push.
-  2) يشغّل workflow «Release» على GitHub (بدون إصدار جديد افتراضيًا).
-  3) يتابع البناء خطوة بخطوة ويطبع الحالة.
-  4) ينزّل ملفات Windows (المثبّت + النسخة المحمولة) ويفكّها في مجلد dist.
+الأمر الافتراضي بيعمل دورة إصدار كاملة، ودي اللي بتخلّي التحديث الذاتي يشتغل:
+  1) يزوّد رقم الإصدار في src-tauri/tauri.conf.json (1.1.2 → 1.1.3).
+     رقم tauri.conf.json هو اللي التطبيق بيقارن بيه نسخته (مش Cargo.toml).
+  2) يعمل commit لكل التعديلات ويعمل push.
+  3) يعمل tag v<version> ويرفعه → يشغّل workflow «Release» اللي بينشر
+     GitHub Release + ملف latest.json الموقَّع اللي التطبيق بيقرأه.
+  4) يتابع البناء، ويتأكد إن latest.json بقى بيعلن الإصدار الجديد فعلاً.
+  5) ينزّل ملفات Windows (المثبّت + النسخة المحمولة) ويفكّها في مجلد dist.
 
 أمثلة:
-  python build-release.py
+  python build-release.py                      # إصدار جديد + Release + تحديث ذاتي
   python build-release.py -m "إصلاح فتح سريع"
-  python build-release.py --tag                 # إصدار جديد v<version> + GitHub Release
-  python build-release.py --version 1.1.3 --tag
-  python build-release.py --watch-only          # راقب أحدث تشغيل ونزّل نتيجته
-  python build-release.py --dry-run             # اطبع الخطة بس من غير أي تنفيذ
+  python build-release.py --version 1.2.0      # رقم إصدار صريح
+  python build-release.py --no-bump            # نفس الإصدار الحالي (مش هيعمل تحديث للمستخدمين)
+  python build-release.py --no-release         # بناء للتحقق بس (workflow_dispatch، بدون Release)
+  python build-release.py --watch-only         # راقب أحدث تشغيل ونزّل نتيجته
+  python build-release.py --dry-run            # اطبع الخطة بس من غير أي تنفيذ
 
 بيانات الدخول: بيستخدم توكن Git Credential Manager الموجود أصلًا للـ push
 (أو GITHUB_TOKEN / GH_TOKEN لو متسجّلين). مفيش أي dependency خارجية.
@@ -159,6 +163,76 @@ def bump_patch(version: str) -> str:
     return f"{major}.{minor}.{patch + 1}"
 
 
+def version_tuple(version: str) -> tuple[int, int, int]:
+    parts = re.findall(r"\d+", version)[:3]
+    while len(parts) < 3:
+        parts.append("0")
+    major, minor, patch = (int(part) for part in parts[:3])
+    return major, minor, patch
+
+
+def app_config_path() -> Path:
+    return ROOT / "src-tauri" / "tauri.conf.json"
+
+
+def set_app_version(new_version: str) -> None:
+    """Writes the version into tauri.conf.json, keeping its CRLF and formatting."""
+    path = app_config_path()
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        text = handle.read()
+    match = re.search(r'("version"\s*:\s*")([^"]+)(")', text)
+    if not match:
+        die('مفيش حقل "version" في src-tauri/tauri.conf.json')
+    updated = text[: match.start(2)] + new_version + text[match.end(2) :]
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        handle.write(updated)
+
+
+def update_endpoint() -> str | None:
+    """The manifest URL the installed app polls (taken from tauri.conf.json)."""
+    try:
+        data = json.loads(app_config_path().read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    endpoints = ((data.get("plugins") or {}).get("updater") or {}).get("endpoints") or []
+    return endpoints[0] if endpoints else None
+
+
+def fetch_manifest(url: str) -> dict | None:
+    request = urllib.request.Request(url, headers={"User-Agent": "noterust-build-release"})
+    try:
+        with _OPENER.open(request, timeout=60) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def verify_update_feed(expected: str, timeout: float = 90.0) -> bool:
+    """Proves the app's own update URL now advertises `expected`."""
+    url = update_endpoint()
+    if not url:
+        warn("مفيش endpoints للتحديث في tauri.conf.json — مش هتحقق من التحديث الذاتي")
+        return False
+    deadline = time.time() + timeout
+    seen: dict | None = None
+    while True:
+        manifest = fetch_manifest(url)
+        if manifest:
+            seen = manifest
+            if str(manifest.get("version") or "").lstrip("v") == expected:
+                if not (manifest.get("platforms") or {}).get("windows-x86_64"):
+                    warn("latest.json مفيهوش منصة windows-x86_64 — التحديث مش هيوصل لويندوز")
+                    return False
+                ok(f"latest.json بيعلن {expected} وفيه حزمة ويندوز موقّعة")
+                return True
+        if time.time() > deadline:
+            break
+        time.sleep(6)
+    warn(f"رابط التحديث لسه بيعلن {seen.get('version') if seen else 'لا شيء'} بدل {expected}")
+    warn(f"   {url}")
+    return False
+
+
 # ---------------------------------------------------------------------------
 # GitHub API
 # ---------------------------------------------------------------------------
@@ -242,7 +316,13 @@ class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoAuthRedirect)
 
 
-def api(path: str, method: str = "GET", payload: dict | None = None, anonymous: bool = False):
+def api(
+    path: str,
+    method: str = "GET",
+    payload: dict | None = None,
+    anonymous: bool = False,
+    soft_404: bool = False,
+):
     url = path if path.startswith("http") else f"{API}{path}"
     data = None
     headers = {
@@ -265,6 +345,8 @@ def api(path: str, method: str = "GET", payload: dict | None = None, anonymous: 
             return json.loads(body.decode("utf-8"))
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", "replace")[:400]
+        if soft_404 and error.code == 404:
+            return None
         if error.code in (401, 403, 404):
             die(
                 f"GitHub رفض الطلب ({error.code}) على {path}.\n"
@@ -311,7 +393,14 @@ def download(url: str, destination: Path, with_auth: bool = True) -> Path:
 # Workflow control
 # ---------------------------------------------------------------------------
 
-def find_run(slug: tuple[str, str], sha: str, event: str, not_before: float, wait_seconds: int = 180) -> dict:
+def find_run(
+    slug: tuple[str, str],
+    sha: str,
+    event: str,
+    not_before: float,
+    wait_seconds: int = 180,
+    ref: str | None = None,
+) -> dict:
     owner, repo = slug
     deadline = time.time() + wait_seconds
     while True:
@@ -325,7 +414,11 @@ def find_run(slug: tuple[str, str], sha: str, event: str, not_before: float, wai
                 ).timestamp()
             except Exception:
                 pass
-            if run.get("head_sha") == sha and created_ts >= not_before - 120:
+            if ref:
+                matches = run.get("head_branch") == ref or run.get("head_sha") == sha
+            else:
+                matches = run.get("head_sha") == sha
+            if matches and created_ts >= not_before - 120:
                 return run
         if time.time() >= deadline:
             die(
@@ -403,12 +496,26 @@ def extract_flat(archive: Path, target: Path) -> None:
             path.rmdir()
 
 
-def download_release_assets(slug: tuple[str, str], tag: str, target: Path) -> list[Path]:
+def get_release(slug: tuple[str, str], tag: str, attempts: int = 15, delay: float = 6.0) -> dict | None:
+    """The publish job runs last, so the release can appear seconds after the run ends."""
     owner, repo = slug
+    release = None
+    for _ in range(attempts):
+        release = api(f"/repos/{owner}/{repo}/releases/tags/{tag}", anonymous=True, soft_404=True)
+        if release and release.get("assets"):
+            return release
+        time.sleep(delay)
+    return release
+
+
+def download_release_assets(slug: tuple[str, str], tag: str, target: Path) -> list[Path]:
     # Release assets of a public repo need no token; keep the anonymous path so
     # a missing token can never block the download step.
-    release = api(f"/repos/{owner}/{repo}/releases/tags/{tag}", anonymous=True)
-    assets = (release or {}).get("assets") or []
+    release = get_release(slug, tag)
+    if not release:
+        warn(f"التاج {tag} لسه مفيش له Release — هجرّب الـ artifacts.")
+        return []
+    assets = release.get("assets") or []
     wanted = [asset for asset in assets if asset["name"].lower().endswith((".exe", ".msi", ".zip", ".json"))]
     if not wanted:
         warn("الـ Release مفيش فيه ملفات Windows — هجرّب الـ artifacts.")
@@ -444,12 +551,14 @@ def show_result(target: Path) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="commit + push + بناء على GitHub Actions + تنزيل exe",
+        description="إصدار جديد + push + Release + بناء على GitHub Actions + تنزيل exe",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("-m", "--message", help="رسالة الـ commit (افتراضيًا: تحديث سريع + التاريخ)")
-    parser.add_argument("--tag", action="store_true", help="اعمل إصدار جديد v<version> وارفع tag (ينتج Release)")
-    parser.add_argument("--version", help="رقم الإصدار مع --tag (مثال 1.1.3)")
+    parser.add_argument("--version", help="رقم إصدار صريح (افتراضيًا يزوّد آخر رقم: 1.1.2 → 1.1.3)")
+    parser.add_argument("--no-bump", action="store_true", help="متغيّرش رقم الإصدار (إعادة بناء نفس النسخة)")
+    parser.add_argument("--no-release", action="store_true", help="ابنِ للتحقق فقط (workflow_dispatch) من غير Release")
+    parser.add_argument("--tag", action="store_true", help="متوافق مع الاستخدام القديم — الـ Release بقى الافتراضي")
     parser.add_argument("--no-commit", action="store_true", help="متسوّش commit، استخدم اللي متعمول")
     parser.add_argument("--no-push", action="store_true", help="متعملش push")
     parser.add_argument("--no-download", action="store_true", help="راقب البناء بس من غير تنزيل")
@@ -478,19 +587,47 @@ def main() -> int:
 
     branch = current_branch()
     dirty = uncommitted_files()
-    version = args.version or app_version()
+    current = app_version()
+    release_mode = (not args.no_release) or args.tag
+    if args.version:
+        version = args.version.strip().lstrip("v")
+    elif release_mode and not args.no_bump:
+        version = bump_patch(current)
+    else:
+        version = current
+    tag = f"v{version}" if release_mode else None
+    version_changes = version != current
 
     if args.dry_run:
         step("الخطة (dry run)")
         say(f"   الفرع: {branch}")
-        say(f"   الإصدار في tauri.conf: {app_version()}")
+        say(f"   الإصدار الحالي في tauri.conf: {current}")
+        say(f"   الإصدار الجديد: {version}" + ("" if version_changes else " (بدون تغيير)"))
         say(f"   تعديلات غير ملتزمة: {len(dirty)} ملف")
         for line in dirty[:15]:
             say(f"      {line}")
-        action = "tag v" + version if args.tag else "workflow_dispatch على " + branch
-        say(f"   التشغيل: {action}")
+        if tag:
+            say(f"   النشر: وسم {tag} → GitHub Release + latest.json (تحديث ذاتي للمستخدمين)")
+        else:
+            say(f"   النشر: بدون Release — workflow_dispatch على {branch} (بناء للتحقق فقط)")
         say(f"   النواتج في: {args.out}")
         return 0
+
+    if tag:
+        if version_changes and version_tuple(version) <= version_tuple(current):
+            die(
+                f"الإصدار {version} لازم يكون أعلى من {current}، "
+                "وإلا التطبيقات المثبّتة مش هتلاقي تحديث."
+            )
+        if version_changes and (args.no_commit or args.no_push):
+            die("تغيير الإصدار محتاج commit وpush قبل التاج — شيل --no-commit/--no-push.")
+        exists = git("tag", "-l", tag).stdout.strip()
+        remote_tags = git("ls-remote", "--tags", "origin", f"refs/tags/{tag}").stdout.strip()
+        if exists or remote_tags:
+            die(
+                f"التاج {tag} موجود بالفعل. جرّب إصدار أعلى:\n"
+                f"   python build-release.py --version {bump_patch(version)}"
+            )
 
     target = (ROOT / args.out).resolve()
 
@@ -517,14 +654,22 @@ def main() -> int:
         show_result(target)
         return 0
 
-    # 1) Commit + push.
+    # 1) Bump the app version, then commit and push.
     step("1/4 · تجهيز الكود")
+    if version_changes:
+        set_app_version(version)
+        ok(f"الإصدار في tauri.conf.json بقى {version}")
     if args.no_commit:
         warn("متخطّي الـ commit (--no-commit)")
     else:
         git("add", "-A")
         if has_staged_changes():
-            message = args.message or f"تحديث سريع {time.strftime('%Y-%m-%d %H:%M')}"
+            stamp = time.strftime("%Y-%m-%d %H:%M")
+            message = args.message or (
+                f"الإصدار {version} — تحديث سريع {stamp}"
+                if version_changes
+                else f"تحديث سريع {stamp}"
+            )
             git("commit", "-m", message)
             ok(f"commit: {message}")
         else:
@@ -543,30 +688,21 @@ def main() -> int:
     # 2) Trigger the workflow.
     step("2/4 · تشغيل البناء على GitHub")
     started = time.time()
-    event = "push"
-    tag = None
-    if args.tag:
-        tag = f"v{version}"
-        exists = git("tag", "-l", tag).stdout.strip()
-        remote_tags = git("ls-remote", "--tags", "origin", f"refs/tags/{tag}").stdout.strip()
-        if exists or remote_tags:
-            die(
-                f"التاج {tag} موجود بالفعل. غيّر الإصدار:\n"
-                f"   python build-release.py --tag --version {bump_patch(version)}"
-            )
+    if tag:
+        event = "push"
         git("tag", "-a", tag, "-m", f"NoteRust {version}")
         git("push", "origin", tag)
-        ok(f"اترفع التاج {tag} → هيتعمل Release")
+        ok(f"اترفع التاج {tag} → بناء + GitHub Release + latest.json")
     else:
+        event = "workflow_dispatch"
         api(
             f"/repos/{owner}/{repo}/actions/workflows/{WORKFLOW_FILE}/dispatches",
             method="POST",
             payload={"ref": branch},
         )
-        event = "workflow_dispatch"
-        ok(f"اتشغّل workflow_dispatch على {branch}")
+        ok(f"اتشغّل workflow_dispatch على {branch} (بدون Release)")
 
-    run = find_run(slug, sha, event, started)
+    run = find_run(slug, sha, event, started, ref=tag)
     run_url = f"https://github.com/{owner}/{repo}/actions/runs/{run['id']}"
     ok(f"run {run['id']} — {run_url}")
 
@@ -607,6 +743,18 @@ def main() -> int:
     if not files:
         download_artifacts(slug, int(run["id"]), target)
     show_result(target)
+
+    if tag:
+        step("التحديث الذاتي")
+        say(f"   الإصدار الجديد: {version}")
+        say(f"   رابط الفحص: {update_endpoint()}")
+        if verify_update_feed(version):
+            say("   التطبيق المثبَّت هيلاقي التحديث أول ما يفتح (فحص بعد ~6 ثواني).")
+        else:
+            say("   ✖ التطبيقات المثبَّتة مش هتشوف التحديث ده. الأسباب الشائعة:")
+            say("      • الـ secret TAURI_SIGNING_PRIVATE_KEY مش متسجّل → مفيش .sig ولا latest.json.")
+            say("      • الـ Release اتعمل draft أو prerelease → /releases/latest مش بيشوفه.")
+
     say("\nتم ✔ — الملفات جاهزة في مجلد النواتج.")
     return 0
 

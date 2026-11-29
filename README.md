@@ -336,16 +336,23 @@ tauri build --target x86_64-unknown-linux-gnu --bundles deb,appimage,rpm
 للتيسير هناك سكربت جاهز يختصر كل خطوات النشر:
 
 ```bash
-python build-release.py            # commit + push + بناء + تنزيل الـ exe في dist/
-python build-release.py -m "رسالة" # مع رسالة كوميت مخصّصة
-python build-release.py --tag       # إصدار جديد (v<version>) وGitHub Release
-python build-release.py --watch-only  # راقب أحدث تشغيل ونزّل نتيجته
-python build-release.py --dry-run     # اطبع الخطة بلا تنفيذ
+python build-release.py              # إصدار جديد تلقائي: 1.1.2 ← 1.1.3 + Release + تحديث ذاتي
+python build-release.py -m "رسالة"   # مع رسالة كوميت مخصّصة
+python build-release.py --version 1.2.0
+python build-release.py --no-release # بناء للتحقق فقط (بلا Release)
+python build-release.py --watch-only # راقب أحدث تشغيل ونزّل نتيجته
+python build-release.py --dry-run    # اطبع الخطة بلا تنفيذ
 ```
 
 أو انقر `build-release.bat` على ويندوز. السكربت يعتمد على بايثون 3 فقط (بلا أي حزمة
 خارجية)، ويستعمل بيانات اعتماد Git المحفوظة، ويتابع البناء لحظياً، ثم يفكّ الملفات في
 مجلد `dist/` (غير مُتتبَّع في git).
+
+الأمر الافتراضي يزوّد رقم الإصدار في `src-tauri/tauri.conf.json` — وهو الرقم الذي يقارن به
+التطبيق نسخته، لا `Cargo.toml` — ثم يدفع وسم `v<version>`. الوسم وحده هو ما يشغّل وظيفة
+النشر ويولّد `latest.json`؛ البناء اليدوي (workflow_dispatch) لا ينشر إصداراً ولا يحدّث
+ملف التحديث. في النهاية يتحقق السكربت من أن رابط التحديث الفعلي صار يعلن الإصدار الجديد،
+وإلا يطبع السبب (غالباً سرّ `TAURI_SIGNING_PRIVATE_KEY` غير مضبوط، أو الإصدار مسوّدة).
 
 ## البنية المعمارية
 
