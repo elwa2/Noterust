@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { api } from "../lib/api";
   import * as store from "../lib/store";
   import { arabicDigits, plural, NOUNS, relativeDay } from "../lib/format";
@@ -22,11 +22,36 @@
   let error = "";
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
+  /** "grid" is the spreadsheet view, "list" the list + editor view. */
+  type Layout = "list" | "grid";
+  const LAYOUT_KEY = "noterust.snippets.layout";
+  let layout: Layout = "grid";
+  const rowTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
   $: codeCount = items.filter((item) => item.kind === "code").length;
   $: promptCount = items.filter((item) => item.kind === "prompt").length;
   $: summary = plural(items.length, NOUNS.snippet);
 
-  onMount(() => void load());
+  onMount(() => {
+    try {
+      const saved = localStorage.getItem(LAYOUT_KEY);
+      if (saved === "list" || saved === "grid") layout = saved;
+    } catch {
+      /* layout memory is optional */
+    }
+    void load();
+  });
+
+  onDestroy(() => rowTimers.forEach((timer) => clearTimeout(timer)));
+
+  function setLayout(next: Layout) {
+    layout = next;
+    try {
+      localStorage.setItem(LAYOUT_KEY, next);
+    } catch {
+      /* ignore */
+    }
+  }
 
   async function load() {
     loading = true;
@@ -121,10 +146,92 @@
     if (!item) return;
     try {
       await navigator.clipboard.writeText(item.content);
-      store.toast("تم نسخ المحتوى");
+      store.toast(item.title ? `تم نسخ «${item.title}»` : "تم نسخ المحتوى");
     } catch {
       store.toast("تعذر النسخ من المتصفح", "error");
     }
+  }
+
+  /** Double-clicking an item copies it right away, without opening it. */
+  function copyQuickly(item: Snippet) {
+    void copy(item);
+  }
+
+  function onItemKeydown(event: KeyboardEvent, item: Snippet) {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      void select(item);
+    }
+  }
+
+  /** Cell edits are saved shortly after you stop typing. */
+  function rowChanged(item: Snippet) {
+    const existing = rowTimers.get(item.id);
+    if (existing) clearTimeout(existing);
+    rowTimers.set(
+      item.id,
+      setTimeout(() => {
+        rowTimers.delete(item.id);
+        void persistRow(item);
+      }, 650),
+    );
+  }
+
+  async function persistRow(item: Snippet) {
+    // The row may have been deleted while the save was pending.
+    if (!items.some((row) => row.id === item.id)) return;
+    try {
+      const saved = await api.updateSnippet(item.id, {
+        title: item.title.trim(),
+        kind: item.kind,
+        language: item.language.trim(),
+        tags: item.tags.trim(),
+        content: item.content,
+      });
+      items = items.map((row) =>
+        row.id === saved.id ? { ...row, updatedAt: saved.updatedAt, isPinned: saved.isPinned } : row,
+      );
+    } catch (err) {
+      store.toast(store.errorMessage(err), "error");
+    }
+  }
+
+  function onCellKeydown(event: KeyboardEvent) {
+    const target = event.target as HTMLElement;
+    if (event.key === "Enter" && target.tagName !== "TEXTAREA") {
+      event.preventDefault();
+      target.blur();
+    }
+  }
+
+  async function toggleKind(item: Snippet) {
+    item.kind = item.kind === "code" ? "prompt" : "code";
+    rowChanged(item);
+  }
+
+  /** A blank row you can type into immediately. */
+  async function addRow() {
+    try {
+      const created = await api.createSnippet({
+        title: "",
+        kind: "code",
+        language: "",
+        tags: "",
+        content: "",
+      });
+      items = [created, ...items];
+      store.toast("صف جديد جاهز — ابدأ الكتابة");
+      await tick();
+      document.querySelector<HTMLInputElement>(`[data-row-title="${created.id}"]`)?.focus();
+    } catch (err) {
+      store.toast(store.errorMessage(err), "error");
+    }
+  }
+
+  async function openInEditor(item: Snippet) {
+    setLayout("list");
+    await tick();
+    await select(item);
   }
 
   async function togglePin(item: Snippet) {
@@ -156,16 +263,25 @@
     <BackButton />
     <div>
       <h1>الأكواد والبرومبت</h1>
-      <p class="muted">احفظ المقاطع الجاهزة والبرومبتات، وانسخها بضغطة واحدة.</p>
+      <p class="muted">احفظ المقاطع الجاهزة والبرومبتات، وانسخها بضغطة واحدة — أو بدبل كليك على العنصر.</p>
     </div>
     <span class="badge">{summary}</span>
   </header>
 
   <div class="scroll content">
     <div class="toolbar">
-      <button class="btn primary" on:click={startNew}>
+      <button class="btn primary" on:click={layout === "grid" ? addRow : startNew}>
         <Icon name="plus" size={14} /> جديد
       </button>
+
+      <div class="layout-toggle">
+        <button class="chip" class:on={layout === "grid"} on:click={() => setLayout("grid")} title="عرض جدول">
+          <Icon name="board" size={13} /> جدول
+        </button>
+        <button class="chip" class:on={layout === "list"} on:click={() => setLayout("list")} title="عرض قائمة مع محرر">
+          <Icon name="checklist" size={13} /> قائمة
+        </button>
+      </div>
       <div class="kind-chips">
         <button class="chip" class:on={kindFilter === ""} on:click={() => setKindFilter("")}>
           الكل <span class="count">{arabicDigits(codeCount + promptCount)}</span>
@@ -189,6 +305,7 @@
       />
     </div>
 
+    {#if layout === "list"}
     <div class="split">
       <aside class="list card">
         {#if loading && items.length === 0}
@@ -200,10 +317,15 @@
           </p>
         {:else}
           {#each items as item (item.id)}
-            <button
+            <div
               class="snippet"
               class:active={active?.id === item.id}
+              role="button"
+              tabindex="0"
+              title="ضغطة للفتح · دبل كليك للنسخ"
               on:click={() => select(item)}
+              on:dblclick={() => copyQuickly(item)}
+              on:keydown={(event) => onItemKeydown(event, item)}
             >
               <div class="snippet-head">
                 <span class="kind" class:prompt={item.kind === "prompt"}>
@@ -212,6 +334,26 @@
                 </span>
                 {#if item.language}<span class="lang">{item.language}</span>{/if}
                 <span class="spacer"></span>
+                <span class="snippet-actions">
+                  <button
+                    class="mini"
+                    type="button"
+                    title="نسخ المحتوى كله"
+                    aria-label="نسخ المحتوى"
+                    on:click|stopPropagation={() => copy(item)}
+                  >
+                    <Icon name="copy" size={12} />
+                  </button>
+                  <button
+                    class="mini danger"
+                    type="button"
+                    title="حذف"
+                    aria-label="حذف العنصر"
+                    on:click|stopPropagation={() => remove(item)}
+                  >
+                    <Icon name="trash" size={12} />
+                  </button>
+                </span>
                 {#if item.isPinned}<span class="pin">📌</span>{/if}
               </div>
               <div class="snippet-title">{item.title || "بدون عنوان"}</div>
@@ -220,7 +362,7 @@
                 <span>{relativeDay(item.updatedAt)}</span>
                 {#if item.tags}<span class="tags">{item.tags}</span>{/if}
               </div>
-            </button>
+            </div>
           {/each}
         {/if}
       </aside>
@@ -295,6 +437,107 @@
         {/if}
       </div>
     </div>
+    {:else}
+      <div class="sheet-wrap card">
+        <table class="sheet">
+          <thead>
+            <tr>
+              <th class="col-num"></th>
+              <th class="col-kind">النوع</th>
+              <th class="col-title">العنوان</th>
+              <th class="col-lang">اللغة</th>
+              <th class="col-tags">الوسوم</th>
+              <th class="col-content">المحتوى</th>
+              <th class="col-date">آخر تحديث</th>
+              <th class="col-act"></th>
+            </tr>
+          </thead>
+          <tbody>
+            {#if items.length === 0}
+              <tr>
+                <td colspan="8" class="sheet-empty">
+                  {loading
+                    ? "جارٍ التحميل…"
+                    : "لا يوجد شيء محفوظ بعد — اضغط «جديد» واكتب مباشرة في الجدول."}
+                </td>
+              </tr>
+            {/if}
+            {#each items as item, index (item.id)}
+              <tr class:code={item.kind === "code"} class:prompt={item.kind === "prompt"}>
+                <td class="col-num num">{arabicDigits(index + 1)}</td>
+                <td class="col-kind">
+                  <button
+                    class="kind-btn"
+                    class:prompt={item.kind === "prompt"}
+                    title="اضغط لتبديل النوع"
+                    on:click={() => toggleKind(item)}
+                  >
+                    <Icon name={item.kind === "prompt" ? "prompt" : "code"} size={11} />
+                    {kindLabels[item.kind]}
+                  </button>
+                </td>
+                <td class="col-title">
+                  <input
+                    class="cell strong"
+                    data-row-title={item.id}
+                    placeholder="بدون عنوان"
+                    bind:value={item.title}
+                    on:input={() => rowChanged(item)}
+                    on:keydown={onCellKeydown}
+                  />
+                </td>
+                <td class="col-lang">
+                  <input
+                    class="cell mono"
+                    dir="ltr"
+                    placeholder="ts, sql…"
+                    bind:value={item.language}
+                    on:input={() => rowChanged(item)}
+                    on:keydown={onCellKeydown}
+                  />
+                </td>
+                <td class="col-tags">
+                  <input
+                    class="cell"
+                    placeholder="وسوم"
+                    bind:value={item.tags}
+                    on:input={() => rowChanged(item)}
+                    on:keydown={onCellKeydown}
+                  />
+                </td>
+                <td class="col-content">
+                  <textarea
+                    class="cell area"
+                    class:mono={item.kind === "code"}
+                    dir={item.kind === "code" ? "ltr" : "auto"}
+                    spellcheck="false"
+                    placeholder={item.kind === "code" ? "// الكود هنا" : "البرومبت هنا…"}
+                    bind:value={item.content}
+                    on:input={() => rowChanged(item)}
+                    on:dblclick={() => copy(item)}
+                    title="دبل كليك ينسخ المحتوى كله"
+                  ></textarea>
+                </td>
+                <td class="col-date faint">{relativeDay(item.updatedAt)}</td>
+                <td class="col-act">
+                  <div class="row-actions">
+                    <button class="mini" title="نسخ المحتوى" on:click={() => copy(item)}>
+                      <Icon name="copy" size={12} />
+                    </button>
+                    <button class="mini" title="فتح في المحرر" on:click={() => openInEditor(item)}>
+                      <Icon name="compose" size={12} />
+                    </button>
+                    <button class="mini danger" title="حذف" on:click={() => remove(item)}>
+                      <Icon name="trash" size={12} />
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
   </div>
 </section>
 
@@ -388,6 +631,171 @@
     min-width: 200px;
   }
 
+  .layout-toggle {
+    display: flex;
+    gap: 6px;
+  }
+
+  .sheet-wrap {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+  }
+
+  .sheet {
+    width: 100%;
+    min-width: 980px;
+    border-collapse: separate;
+    border-spacing: 0;
+    table-layout: fixed;
+    font-size: 0.82em;
+  }
+
+  .sheet th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    padding: 8px 10px;
+    background: var(--bg-raised);
+    border-bottom: 1px solid var(--border-strong);
+    color: var(--text-faint);
+    font-size: 0.86em;
+    font-weight: 600;
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  .sheet td {
+    padding: 3px 5px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+
+  .sheet tbody tr:hover td {
+    background: var(--bg-hover);
+  }
+
+  .sheet tbody tr.code td:first-child {
+    border-inline-start: 3px solid var(--accent);
+  }
+
+  .sheet tbody tr.prompt td:first-child {
+    border-inline-start: 3px solid var(--success);
+  }
+
+  .col-num {
+    width: 40px;
+  }
+
+  .col-kind {
+    width: 84px;
+  }
+
+  .col-title {
+    width: 200px;
+  }
+
+  .col-lang {
+    width: 96px;
+  }
+
+  .col-tags {
+    width: 130px;
+  }
+
+  .col-content {
+    width: auto;
+  }
+
+  .col-date {
+    width: 86px;
+  }
+
+  .col-act {
+    width: 104px;
+  }
+
+  .num {
+    text-align: center;
+    color: var(--text-faint);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .cell {
+    width: 100%;
+    padding: 5px 7px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 0.97em;
+    text-align: right;
+    outline: none;
+  }
+
+  .cell:hover {
+    border-color: var(--border);
+  }
+
+  .cell:focus {
+    background: var(--bg);
+    border-color: var(--accent);
+  }
+
+  .cell.strong {
+    font-weight: 600;
+  }
+
+  .cell.mono {
+    font-family: "Cascadia Code", "Consolas", "Courier New", monospace;
+    font-size: 0.92em;
+    text-align: left;
+  }
+
+  .area {
+    display: block;
+    height: 46px;
+    min-height: 46px;
+    resize: none;
+    overflow: auto;
+    line-height: 1.55;
+    white-space: pre;
+    tab-size: 2;
+  }
+
+  .kind-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font: inherit;
+    font-size: 0.85em;
+    cursor: pointer;
+  }
+
+  .kind-btn.prompt {
+    border-color: color-mix(in srgb, var(--success) 45%, transparent);
+    background: color-mix(in srgb, var(--success) 14%, transparent);
+    color: var(--success);
+  }
+
+  .row-actions {
+    display: flex;
+    gap: 4px;
+    justify-content: flex-end;
+  }
+
+  .sheet-empty {
+    padding: 26px 14px;
+    text-align: center;
+    color: var(--text-faint);
+  }
+
   .split {
     flex: 1;
     min-height: 0;
@@ -415,6 +823,7 @@
   }
 
   .snippet {
+    position: relative;
     text-align: right;
     padding: 9px 10px;
     border-radius: var(--radius-sm);
@@ -423,6 +832,51 @@
     flex-direction: column;
     gap: 4px;
     width: 100%;
+    cursor: pointer;
+  }
+
+  .snippet:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+  }
+
+  .snippet-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    opacity: 0;
+    transition: opacity 0.12s ease;
+  }
+
+  .snippet:hover .snippet-actions,
+  .snippet:focus-within .snippet-actions,
+  .snippet.active .snippet-actions {
+    opacity: 1;
+  }
+
+  .mini {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-raised);
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .mini:hover {
+    color: var(--text);
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+  }
+
+  .mini.danger:hover {
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 45%, transparent);
   }
 
   .snippet:hover {

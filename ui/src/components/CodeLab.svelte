@@ -153,7 +153,7 @@ console.log(greeting("NoteRust"));`;
   {#if tab === "editor"}
   <header class="cl-head">
     <div class="cl-title">
-      <Icon name="prompt" size={16} />
+      <Icon name="terminal" size={16} />
       <strong>معمل الكود</strong>
       <span class="lang-badge">
         {languageLabel(active)}{lang === "auto" ? " · تلقائي" : ""}
