@@ -75,7 +75,9 @@
   ];
 
   $: visible = commands.filter((command) => command.label.includes(query.trim()));
-  $: if (selected >= visible.length) selected = 0;
+  $: shownResults = results.slice(0, 8);
+  $: entryCount = visible.length + shownResults.length;
+  $: if (selected >= entryCount) selected = 0;
 
   onMount(() => {
     input?.focus();
@@ -109,20 +111,33 @@
     await store.openNote(note.id);
   }
 
+  /** Selection spans commands first, then the note results. */
+  function activate(index: number) {
+    if (index < visible.length) {
+      runCommand(index);
+      return;
+    }
+    const note = shownResults[index - visible.length];
+    if (note) void openResult(note);
+  }
+
   function onKeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {
+      // App also listens for Escape: closing the palette must not navigate away.
+      event.preventDefault();
+      event.stopPropagation();
       dispatch("close");
       return;
     }
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      selected = Math.min(visible.length - 1, selected + 1);
+      selected = Math.min(entryCount - 1, selected + 1);
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       selected = Math.max(0, selected - 1);
     } else if (event.key === "Enter") {
       event.preventDefault();
-      runCommand(selected);
+      activate(selected);
     }
   }
 </script>
@@ -155,8 +170,13 @@
 
       {#if results.length > 0}
         <div class="section">الملاحظات</div>
-        {#each results.slice(0, 8) as result (result.id)}
-          <button class="entry" on:click={() => openResult(result)}>
+        {#each shownResults as result, offset (result.id)}
+          <button
+            class="entry"
+            class:selected={visible.length + offset === selected}
+            on:mousemove={() => (selected = visible.length + offset)}
+            on:click={() => openResult(result)}
+          >
             <span class="label">{result.title || "بدون عنوان"}</span>
             <span class="hint">{result.preview.slice(0, 60)}</span>
           </button>

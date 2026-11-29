@@ -2,17 +2,26 @@
   import { onDestroy, onMount, tick } from "svelte";
   import { api } from "../lib/api";
   import * as store from "../lib/store";
-  import { arabicDigits, plural, NOUNS, relativeDay } from "../lib/format";
+  import { arabicDateTime, arabicDigits, plural, NOUNS, relativeDay } from "../lib/format";
   import Icon from "./Icon.svelte";
   import BackButton from "./BackButton.svelte";
   import type { Snippet } from "../lib/types";
 
   type Kind = "code" | "prompt";
+  type Layout = "list" | "grid";
+  type SortKey = "pinned" | "title" | "kind" | "language" | "tags" | "updatedAt";
 
+  const LAYOUT_KEY = "noterust.snippets.layout";
+  const TAB_KEY = "noterust.snippets.tab";
+
+  /** Everything is loaded once; tabs, search and sorting are instant and local. */
   let items: Snippet[] = [];
   let loading = true;
-  let kindFilter: "" | Kind = "";
   let query = "";
+  let tab: Kind = "code";
+  let layout: Layout = "grid";
+  let sortKey: SortKey = "updatedAt";
+  let sortDesc = true;
 
   let active: Snippet | null = null;
   let isNew = false;
@@ -20,29 +29,95 @@
   let saving = false;
   let dirty = false;
   let error = "";
-  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  /** One click opens after a short delay; a double click cancels it and copies. */
+  let openTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /** "grid" is the spreadsheet view, "list" the list + editor view. */
-  type Layout = "list" | "grid";
-  const LAYOUT_KEY = "noterust.snippets.layout";
-  let layout: Layout = "grid";
-  const rowTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  const collator = new Intl.Collator("ar", { numeric: true, sensitivity: "base" });
+  const kindLabels: Record<Kind, string> = { code: "كود", prompt: "برومبت" };
 
   $: codeCount = items.filter((item) => item.kind === "code").length;
   $: promptCount = items.filter((item) => item.kind === "prompt").length;
   $: summary = plural(items.length, NOUNS.snippet);
+  $: visible = filterAndSort(items, tab, query, sortKey, sortDesc);
+
+  function filterAndSort(
+    list: Snippet[],
+    kind: Kind,
+    text: string,
+    key: SortKey,
+    desc: boolean,
+  ): Snippet[] {
+    const needle = text.trim().toLowerCase();
+    const rows = list.filter((item) => {
+      if (item.kind !== kind) return false;
+      if (!needle) return true;
+      return (
+        item.title.toLowerCase().includes(needle) ||
+        item.language.toLowerCase().includes(needle) ||
+        item.tags.toLowerCase().includes(needle) ||
+        item.content.toLowerCase().includes(needle)
+      );
+    });
+    return rows.sort((a, b) => {
+      if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+      let result = 0;
+      switch (key) {
+        case "title":
+          result = collator.compare(a.title, b.title);
+          break;
+        case "kind":
+          result = collator.compare(a.kind, b.kind);
+          break;
+        case "language":
+          result = collator.compare(a.language, b.language);
+          break;
+        case "tags":
+          result = collator.compare(a.tags, b.tags);
+          break;
+        case "pinned":
+          result = Number(a.isPinned) - Number(b.isPinned);
+          break;
+        case "updatedAt":
+          result = a.updatedAt - b.updatedAt;
+          break;
+      }
+      return desc ? -result : result;
+    });
+  }
+
+  function sortBy(key: SortKey) {
+    if (sortKey === key) sortDesc = !sortDesc;
+    else {
+      sortKey = key;
+      sortDesc = key === "updatedAt" || key === "pinned";
+    }
+  }
+
+  function sortMark(key: SortKey): string {
+    if (sortKey !== key) return "↕";
+    return sortDesc ? "▼" : "▲";
+  }
 
   onMount(() => {
     try {
-      const saved = localStorage.getItem(LAYOUT_KEY);
-      if (saved === "list" || saved === "grid") layout = saved;
+      const savedLayout = localStorage.getItem(LAYOUT_KEY);
+      if (savedLayout === "list" || savedLayout === "grid") layout = savedLayout;
+      const savedTab = localStorage.getItem(TAB_KEY);
+      if (savedTab === "code" || savedTab === "prompt") tab = savedTab;
     } catch {
-      /* layout memory is optional */
+      /* preferences are optional */
     }
     void load();
   });
 
-  onDestroy(() => rowTimers.forEach((timer) => clearTimeout(timer)));
+  onDestroy(() => cancelOpen());
+
+  function cancelOpen() {
+    if (openTimer) {
+      clearTimeout(openTimer);
+      openTimer = null;
+    }
+  }
 
   function setLayout(next: Layout) {
     layout = next;
@@ -53,28 +128,29 @@
     }
   }
 
+  async function setTab(next: Kind) {
+    if (next === tab) return;
+    cancelOpen();
+    if (dirty) await save();
+    tab = next;
+    try {
+      localStorage.setItem(TAB_KEY, next);
+    } catch {
+      /* ignore */
+    }
+    if (active && active.kind !== next) clearSelection();
+  }
+
   async function load() {
     loading = true;
     try {
-      items = await api.listSnippets(query.trim() || undefined, kindFilter || undefined);
-      if (active && !items.some((item) => item.id === active?.id)) {
-        clearSelection();
-      }
+      items = await api.listSnippets();
+      if (active && !items.some((item) => item.id === active?.id)) clearSelection();
     } catch (err) {
       store.toast(store.errorMessage(err), "error");
     } finally {
       loading = false;
     }
-  }
-
-  function searchSoon() {
-    if (searchTimer) clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => void load(), 220);
-  }
-
-  function setKindFilter(next: "" | Kind) {
-    kindFilter = next;
-    void load();
   }
 
   function preview(item: Snippet): string {
@@ -86,7 +162,7 @@
     isNew = false;
     dirty = false;
     error = "";
-    form = { title: "", kind: "code", language: "", tags: "", content: "" };
+    form = { title: "", kind: tab, language: "", tags: "", content: "" };
   }
 
   async function select(item: Snippet) {
@@ -108,6 +184,9 @@
     if (dirty) await save();
     clearSelection();
     isNew = true;
+    setLayout("list");
+    await tick();
+    document.querySelector<HTMLInputElement>(".title-input")?.focus();
   }
 
   function markDirty() {
@@ -133,6 +212,14 @@
       dirty = false;
       isNew = false;
       active = saved;
+      if (tab !== saved.kind) {
+        tab = saved.kind;
+        try {
+          localStorage.setItem(TAB_KEY, saved.kind);
+        } catch {
+          /* ignore */
+        }
+      }
       await load();
       store.toast(creating ? "تم حفظ العنصر الجديد" : "تم حفظ التعديلات");
     } catch (err) {
@@ -144,16 +231,31 @@
 
   async function copy(item: Snippet | null = active) {
     if (!item) return;
+    await copyText(item.content, item.title ? `«${item.title}»` : "المحتوى");
+  }
+
+  /** Any column can be copied on its own from its little copy button. */
+  async function copyText(value: string, label: string) {
+    cancelOpen();
+    if (!value) return;
     try {
-      await navigator.clipboard.writeText(item.content);
-      store.toast(item.title ? `تم نسخ «${item.title}»` : "تم نسخ المحتوى");
+      await navigator.clipboard.writeText(value);
+      store.toast(`تم نسخ ${label}`);
     } catch {
       store.toast("تعذر النسخ من المتصفح", "error");
     }
   }
 
-  /** Double-clicking an item copies it right away, without opening it. */
-  function copyQuickly(item: Snippet) {
+  function titleClick(item: Snippet) {
+    cancelOpen();
+    openTimer = setTimeout(() => {
+      openTimer = null;
+      void openInEditor(item);
+    }, 230);
+  }
+
+  function titleDoubleClick(item: Snippet) {
+    cancelOpen();
     void copy(item);
   }
 
@@ -161,70 +263,6 @@
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       void select(item);
-    }
-  }
-
-  /** Cell edits are saved shortly after you stop typing. */
-  function rowChanged(item: Snippet) {
-    const existing = rowTimers.get(item.id);
-    if (existing) clearTimeout(existing);
-    rowTimers.set(
-      item.id,
-      setTimeout(() => {
-        rowTimers.delete(item.id);
-        void persistRow(item);
-      }, 650),
-    );
-  }
-
-  async function persistRow(item: Snippet) {
-    // The row may have been deleted while the save was pending.
-    if (!items.some((row) => row.id === item.id)) return;
-    try {
-      const saved = await api.updateSnippet(item.id, {
-        title: item.title.trim(),
-        kind: item.kind,
-        language: item.language.trim(),
-        tags: item.tags.trim(),
-        content: item.content,
-      });
-      items = items.map((row) =>
-        row.id === saved.id ? { ...row, updatedAt: saved.updatedAt, isPinned: saved.isPinned } : row,
-      );
-    } catch (err) {
-      store.toast(store.errorMessage(err), "error");
-    }
-  }
-
-  function onCellKeydown(event: KeyboardEvent) {
-    const target = event.target as HTMLElement;
-    if (event.key === "Enter" && target.tagName !== "TEXTAREA") {
-      event.preventDefault();
-      target.blur();
-    }
-  }
-
-  async function toggleKind(item: Snippet) {
-    item.kind = item.kind === "code" ? "prompt" : "code";
-    rowChanged(item);
-  }
-
-  /** A blank row you can type into immediately. */
-  async function addRow() {
-    try {
-      const created = await api.createSnippet({
-        title: "",
-        kind: "code",
-        language: "",
-        tags: "",
-        content: "",
-      });
-      items = [created, ...items];
-      store.toast("صف جديد جاهز — ابدأ الكتابة");
-      await tick();
-      document.querySelector<HTMLInputElement>(`[data-row-title="${created.id}"]`)?.focus();
-    } catch (err) {
-      store.toast(store.errorMessage(err), "error");
     }
   }
 
@@ -254,8 +292,6 @@
       store.toast(store.errorMessage(err), "error");
     }
   }
-
-  const kindLabels: Record<Kind, string> = { code: "كود", prompt: "برومبت" };
 </script>
 
 <section class="view-page">
@@ -263,16 +299,37 @@
     <BackButton />
     <div>
       <h1>الأكواد والبرومبت</h1>
-      <p class="muted">احفظ المقاطع الجاهزة والبرومبتات، وانسخها بضغطة واحدة — أو بدبل كليك على العنصر.</p>
+      <p class="muted">اضغط على الاسم للفتح، أو مرتين لنسخ المحتوى فوراً — وله كل عمود زر نسخ خاص به.</p>
     </div>
     <span class="badge">{summary}</span>
   </header>
 
   <div class="scroll content">
     <div class="toolbar">
-      <button class="btn primary" on:click={layout === "grid" ? addRow : startNew}>
+      <button class="btn primary" on:click={startNew}>
         <Icon name="plus" size={14} /> جديد
       </button>
+
+      <div class="tabs" role="tablist" aria-label="نوع العناصر">
+        <button
+          class="tab"
+          class:on={tab === "code"}
+          role="tab"
+          aria-selected={tab === "code"}
+          on:click={() => void setTab("code")}
+        >
+          الأكواد <span class="count">{arabicDigits(codeCount)}</span>
+        </button>
+        <button
+          class="tab"
+          class:on={tab === "prompt"}
+          role="tab"
+          aria-selected={tab === "prompt"}
+          on:click={() => void setTab("prompt")}
+        >
+          البرومبتات <span class="count">{arabicDigits(promptCount)}</span>
+        </button>
+      </div>
 
       <div class="layout-toggle">
         <button class="chip" class:on={layout === "grid"} on:click={() => setLayout("grid")} title="عرض جدول">
@@ -282,26 +339,11 @@
           <Icon name="checklist" size={13} /> قائمة
         </button>
       </div>
-      <div class="kind-chips">
-        <button class="chip" class:on={kindFilter === ""} on:click={() => setKindFilter("")}>
-          الكل <span class="count">{arabicDigits(codeCount + promptCount)}</span>
-        </button>
-        <button class="chip" class:on={kindFilter === "code"} on:click={() => setKindFilter("code")}>
-          أكواد <span class="count">{arabicDigits(codeCount)}</span>
-        </button>
-        <button
-          class="chip"
-          class:on={kindFilter === "prompt"}
-          on:click={() => setKindFilter("prompt")}
-        >
-          برومبت <span class="count">{arabicDigits(promptCount)}</span>
-        </button>
-      </div>
+
       <input
         class="search"
-        placeholder="ابحث في العنوان أو المحتوى أو الوسوم…"
+        placeholder="ابحث فوراً في الاسم أو الكود أو الوسوم…"
         bind:value={query}
-        on:input={searchSoon}
       />
     </div>
 
@@ -310,13 +352,13 @@
       <aside class="list card">
         {#if loading && items.length === 0}
           <p class="faint pad">جارٍ التحميل…</p>
-        {:else if items.length === 0}
+        {:else if visible.length === 0}
           <p class="empty">
-            لا يوجد شيء محفوظ بعد.<br />
-            اضغط «جديد» لحفظ أول كود أو برومبت.
+            {query ? "لا توجد نتائج مطابقة." : "لا يوجد شيء محفوظ في هذا التبويب بعد."}<br />
+            اضغط «جديد» لحفظ أول عنصر.
           </p>
         {:else}
-          {#each items as item (item.id)}
+          {#each visible as item (item.id)}
             <div
               class="snippet"
               class:active={active?.id === item.id}
@@ -324,7 +366,7 @@
               tabindex="0"
               title="ضغطة للفتح · دبل كليك للنسخ"
               on:click={() => select(item)}
-              on:dblclick={() => copyQuickly(item)}
+              on:dblclick={() => void copy(item)}
               on:keydown={(event) => onItemKeydown(event, item)}
             >
               <div class="snippet-head">
@@ -443,91 +485,113 @@
           <thead>
             <tr>
               <th class="col-num"></th>
-              <th class="col-kind">النوع</th>
-              <th class="col-title">العنوان</th>
-              <th class="col-lang">اللغة</th>
-              <th class="col-tags">الوسوم</th>
-              <th class="col-content">المحتوى</th>
-              <th class="col-date">آخر تحديث</th>
+              <th class="col-kind">
+                <button class="sort" on:click={() => sortBy("kind")}>النوع {sortMark("kind")}</button>
+              </th>
+              <th class="col-title">
+                <button class="sort" on:click={() => sortBy("title")}>الاسم {sortMark("title")}</button>
+              </th>
+              <th class="col-lang">
+                <button class="sort" on:click={() => sortBy("language")}>اللغة {sortMark("language")}</button>
+              </th>
+              <th class="col-tags">
+                <button class="sort" on:click={() => sortBy("tags")}>الوسوم {sortMark("tags")}</button>
+              </th>
+              <th class="col-date">
+                <button class="sort" on:click={() => sortBy("updatedAt")}>آخر تحديث {sortMark("updatedAt")}</button>
+              </th>
               <th class="col-act"></th>
             </tr>
           </thead>
           <tbody>
-            {#if items.length === 0}
+            {#if visible.length === 0}
               <tr>
-                <td colspan="8" class="sheet-empty">
+                <td colspan="7" class="sheet-empty">
                   {loading
                     ? "جارٍ التحميل…"
-                    : "لا يوجد شيء محفوظ بعد — اضغط «جديد» واكتب مباشرة في الجدول."}
+                    : query
+                      ? "لا توجد نتائج مطابقة."
+                      : "لا يوجد شيء محفوظ في هذا التبويب بعد — اضغط «جديد»."}
                 </td>
               </tr>
             {/if}
-            {#each items as item, index (item.id)}
+            {#each visible as item, index (item.id)}
               <tr class:code={item.kind === "code"} class:prompt={item.kind === "prompt"}>
                 <td class="col-num num">{arabicDigits(index + 1)}</td>
                 <td class="col-kind">
-                  <button
-                    class="kind-btn"
-                    class:prompt={item.kind === "prompt"}
-                    title="اضغط لتبديل النوع"
-                    on:click={() => toggleKind(item)}
-                  >
+                  <span class="kind-label" class:prompt={item.kind === "prompt"}>
                     <Icon name={item.kind === "prompt" ? "prompt" : "code"} size={11} />
                     {kindLabels[item.kind]}
-                  </button>
+                  </span>
+                  <button
+                    class="cell-copy"
+                    title="نسخ النوع"
+                    aria-label="نسخ النوع"
+                    on:click={() => copyText(kindLabels[item.kind], "النوع")}
+                  ><Icon name="copy" size={10} /></button>
                 </td>
                 <td class="col-title">
-                  <input
-                    class="cell strong"
+                  <button
+                    class="name-cell"
                     data-row-title={item.id}
-                    placeholder="بدون عنوان"
-                    bind:value={item.title}
-                    on:input={() => rowChanged(item)}
-                    on:keydown={onCellKeydown}
-                  />
+                    title="ضغطة للفتح · دبل كليك لنسخ المحتوى"
+                    on:click={() => titleClick(item)}
+                    on:dblclick={() => titleDoubleClick(item)}
+                  >
+                    <span class="name-text">{item.title || "بدون عنوان"}</span>
+                  </button>
+                  <button
+                    class="cell-copy"
+                    title="نسخ الاسم"
+                    aria-label="نسخ الاسم"
+                    on:click|stopPropagation={() => copyText(item.title, "الاسم")}
+                  ><Icon name="copy" size={10} /></button>
                 </td>
                 <td class="col-lang">
-                  <input
-                    class="cell mono"
-                    dir="ltr"
-                    placeholder="ts, sql…"
-                    bind:value={item.language}
-                    on:input={() => rowChanged(item)}
-                    on:keydown={onCellKeydown}
-                  />
+                  <span class="cell-text mono" dir="ltr">{item.language || "—"}</span>
+                  <button
+                    class="cell-copy"
+                    title="نسخ اللغة"
+                    aria-label="نسخ اللغة"
+                    on:click={() => copyText(item.language, "اللغة")}
+                  ><Icon name="copy" size={10} /></button>
                 </td>
                 <td class="col-tags">
-                  <input
-                    class="cell"
-                    placeholder="وسوم"
-                    bind:value={item.tags}
-                    on:input={() => rowChanged(item)}
-                    on:keydown={onCellKeydown}
-                  />
+                  <span class="cell-text">{item.tags || "—"}</span>
+                  <button
+                    class="cell-copy"
+                    title="نسخ الوسوم"
+                    aria-label="نسخ الوسوم"
+                    on:click={() => copyText(item.tags, "الوسوم")}
+                  ><Icon name="copy" size={10} /></button>
                 </td>
-                <td class="col-content">
-                  <textarea
-                    class="cell area"
-                    class:mono={item.kind === "code"}
-                    dir={item.kind === "code" ? "ltr" : "auto"}
-                    spellcheck="false"
-                    placeholder={item.kind === "code" ? "// الكود هنا" : "البرومبت هنا…"}
-                    bind:value={item.content}
-                    on:input={() => rowChanged(item)}
-                    on:dblclick={() => copy(item)}
-                    title="دبل كليك ينسخ المحتوى كله"
-                  ></textarea>
+                <td class="col-date faint">
+                  <span class="cell-text">{relativeDay(item.updatedAt)}</span>
+                  <button
+                    class="cell-copy"
+                    title="نسخ التاريخ"
+                    aria-label="نسخ التاريخ"
+                    on:click={() => copyText(arabicDateTime(item.updatedAt), "التاريخ")}
+                  ><Icon name="copy" size={10} /></button>
                 </td>
-                <td class="col-date faint">{relativeDay(item.updatedAt)}</td>
                 <td class="col-act">
                   <div class="row-actions">
-                    <button class="mini" title="نسخ المحتوى" on:click={() => copy(item)}>
+                    <button class="mini" title="نسخ المحتوى" aria-label="نسخ المحتوى" on:click={() => copy(item)}>
                       <Icon name="copy" size={12} />
                     </button>
-                    <button class="mini" title="فتح في المحرر" on:click={() => openInEditor(item)}>
+                    <button class="mini" title="فتح في المحرر" aria-label="فتح في المحرر" on:click={() => openInEditor(item)}>
                       <Icon name="compose" size={12} />
                     </button>
-                    <button class="mini danger" title="حذف" on:click={() => remove(item)}>
+                    <button
+                      class="mini"
+                      class:pinned={item.isPinned}
+                      title={item.isPinned ? "إلغاء التثبيت" : "تثبيت"}
+                      aria-label="تثبيت"
+                      on:click={() => togglePin(item)}
+                    >
+                      <Icon name="pin" size={12} />
+                    </button>
+                    <button class="mini danger" title="حذف" aria-label="حذف" on:click={() => remove(item)}>
                       <Icon name="trash" size={12} />
                     </button>
                   </div>
@@ -588,7 +652,6 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
-    min-height: 0;
   }
 
   .toolbar {
@@ -598,9 +661,35 @@
     flex-wrap: wrap;
   }
 
-  .kind-chips {
+  .tabs {
     display: flex;
-    gap: 6px;
+    gap: 4px;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--bg-elevated);
+  }
+
+  .tab {
+    border: 0;
+    border-radius: 7px;
+    padding: 5px 13px;
+    font: inherit;
+    font-size: 0.82em;
+    color: var(--text-muted);
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .tab.on {
+    color: var(--accent);
+    background: var(--accent-soft);
+    font-weight: 600;
+  }
+
+  .tab .count {
+    font-size: 0.85em;
+    opacity: 0.75;
   }
 
   .chip {
@@ -621,11 +710,6 @@
     background: var(--accent-soft);
   }
 
-  .chip .count {
-    font-size: 0.85em;
-    opacity: 0.75;
-  }
-
   .search {
     flex: 1;
     min-width: 200px;
@@ -644,7 +728,7 @@
 
   .sheet {
     width: 100%;
-    min-width: 980px;
+    min-width: 860px;
     border-collapse: separate;
     border-spacing: 0;
     table-layout: fixed;
@@ -655,7 +739,7 @@
     position: sticky;
     top: 0;
     z-index: 2;
-    padding: 8px 10px;
+    padding: 6px 8px;
     background: var(--bg-raised);
     border-bottom: 1px solid var(--border-strong);
     color: var(--text-faint);
@@ -665,8 +749,21 @@
     white-space: nowrap;
   }
 
+  .sort {
+    border: 0;
+    padding: 0;
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .sort:hover {
+    color: var(--accent);
+  }
+
   .sheet td {
-    padding: 3px 5px;
+    padding: 4px 6px;
     border-bottom: 1px solid var(--border);
     vertical-align: middle;
   }
@@ -688,31 +785,27 @@
   }
 
   .col-kind {
-    width: 84px;
+    width: 88px;
   }
 
   .col-title {
-    width: 200px;
+    width: 260px;
   }
 
   .col-lang {
-    width: 96px;
+    width: 100px;
   }
 
   .col-tags {
-    width: 130px;
-  }
-
-  .col-content {
-    width: auto;
+    width: 150px;
   }
 
   .col-date {
-    width: 86px;
+    width: 100px;
   }
 
   .col-act {
-    width: 104px;
+    width: 132px;
   }
 
   .num {
@@ -721,67 +814,86 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .cell {
-    width: 100%;
-    padding: 5px 7px;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    font-size: 0.97em;
-    text-align: right;
-    outline: none;
+  .cell-text {
+    display: inline-block;
+    max-width: calc(100% - 20px);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: middle;
   }
 
-  .cell:hover {
-    border-color: var(--border);
-  }
-
-  .cell:focus {
-    background: var(--bg);
-    border-color: var(--accent);
-  }
-
-  .cell.strong {
-    font-weight: 600;
-  }
-
-  .cell.mono {
+  .mono {
     font-family: "Cascadia Code", "Consolas", "Courier New", monospace;
     font-size: 0.92em;
-    text-align: left;
   }
 
-  .area {
-    display: block;
-    height: 46px;
-    min-height: 46px;
-    resize: none;
-    overflow: auto;
-    line-height: 1.55;
-    white-space: pre;
-    tab-size: 2;
-  }
-
-  .kind-btn {
+  .kind-label {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 3px 9px;
-    border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+    padding: 2px 8px;
     border-radius: 999px;
     background: var(--accent-soft);
     color: var(--accent);
-    font: inherit;
     font-size: 0.85em;
-    cursor: pointer;
   }
 
-  .kind-btn.prompt {
-    border-color: color-mix(in srgb, var(--success) 45%, transparent);
+  .kind-label.prompt {
     background: color-mix(in srgb, var(--success) 14%, transparent);
     color: var(--success);
+  }
+
+  .name-cell {
+    display: inline-block;
+    max-width: calc(100% - 20px);
+    border: 0;
+    padding: 0;
+    font: inherit;
+    font-weight: 600;
+    color: var(--text);
+    background: transparent;
+    cursor: pointer;
+    vertical-align: middle;
+  }
+
+  .name-cell:hover .name-text {
+    color: var(--accent);
+    text-decoration: underline;
+  }
+
+  .name-text {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cell-copy {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    margin-inline-start: 2px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    color: var(--text-faint);
+    background: transparent;
+    cursor: pointer;
+    opacity: 0;
+    vertical-align: middle;
+  }
+
+  td:hover .cell-copy,
+  .cell-copy:focus-visible {
+    opacity: 1;
+  }
+
+  .cell-copy:hover {
+    color: var(--accent);
+    background: var(--bg-hover);
   }
 
   .row-actions {
@@ -872,6 +984,10 @@
     color: var(--text);
     background: var(--bg-hover);
     border-color: var(--border-strong);
+  }
+
+  .mini.pinned {
+    color: var(--accent);
   }
 
   .mini.danger:hover {

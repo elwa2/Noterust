@@ -89,6 +89,7 @@
       ? allowed.filter((entry) => entry !== value)
       : [...allowed, value].sort((a, b) => b - a);
     plans = [];
+    plansFor = "";
   }
 
   /** Computes every distinct way to break the amount with the available notes. */
@@ -314,7 +315,7 @@
       </div>
     {:else if target > 0 && allowed.length === 0}
       <p class="faint bad">علّم فئة واحدة على الأقل من الفئات المتاحة.</p>
-    {:else if target > 0 && plansFor === amount}
+    {:else if target > 0 && plans.length === 0 && plansFor === amount}
       <p class="faint">المبلغ أصغر من قيمة أصغر فئة متاحة.</p>
     {/if}
   </section>

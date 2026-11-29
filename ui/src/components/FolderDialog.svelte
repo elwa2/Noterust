@@ -22,7 +22,24 @@
   const icons = ["📁", "📝", "💼", "🏠", "💡", "📚", "🎯", "🧾", "🛒", "✈️", "🎵", "🔬", "❤️", "⭐"];
   const colors = ["#e8b830", "#e07a5f", "#57c785", "#4fa8e0", "#b48ce8", "#8ab4f8", "#f2a65a", "#9a968f"];
 
-  $: options = store.flattenFolders($folders).filter((item) => item.id !== folder?.id);
+  /** A folder cannot be moved inside itself or any of its descendants. */
+  function forbiddenParents(nodes: FolderNode[], id: number): Set<number> {
+    const ids = new Set<number>([id]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const node of store.flattenFolders(nodes)) {
+        if (node.parentId !== null && ids.has(node.parentId) && !ids.has(node.id)) {
+          ids.add(node.id);
+          changed = true;
+        }
+      }
+    }
+    return ids;
+  }
+
+  $: excluded = folder ? forbiddenParents($folders, folder.id) : new Set<number>();
+  $: options = store.flattenFolders($folders).filter((item) => !excluded.has(item.id));
 
   async function submit() {
     const trimmed = name.trim();

@@ -37,7 +37,7 @@ console.log(greeting("NoteRust"));`;
   let tab: "editor" | "tools" = "editor";
 
   $: detected = detectLanguage(code);
-  $: active: LanguageId = lang === "auto" ? detected : lang;
+  $: active = (lang === "auto" ? detected : lang) as LanguageId;
   $: numbers = Array.from({ length: countLines(code) }, (_, index) => index + 1);
   $: if (ready) schedulePaint(code, active);
   $: if (ready) scheduleSave(code);

@@ -20,8 +20,10 @@
   let repeat = "";
   let adding = false;
   let error = "";
+  /** Ticks so "today" filters follow the clock across midnight. */
+  let now = Date.now();
 
-  $: startOfToday = new Date(new Date().toDateString()).getTime();
+  $: startOfToday = new Date(new Date(now).toDateString()).getTime();
   $: openTasks = tasks.filter((task) => !task.isDone);
   $: openCount = openTasks.length;
   $: todayCount = openTasks.filter((task) => dueToday(task)).length;
@@ -47,7 +49,11 @@
     { key: "3", label: "منخفضة", value: openTasks.filter((task) => task.priority === 3).length, color: "var(--success)" },
   ];
 
-  onMount(() => void load());
+  onMount(() => {
+    void load();
+    const timer = setInterval(() => (now = Date.now()), 60_000);
+    return () => clearInterval(timer);
+  });
 
   async function load() {
     loading = true;

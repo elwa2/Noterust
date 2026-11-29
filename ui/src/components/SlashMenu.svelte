@@ -35,7 +35,7 @@
   let selected = 0;
 
   $: filtered = items.filter((item) => item.label.includes(query.trim()));
-  $: visible = filtered.length > 0 ? filtered : items;
+  $: visible = filtered;
   $: if (selected >= visible.length) selected = 0;
 
   function choose(index: number) {
@@ -45,6 +45,7 @@
   }
 
   function onKeydown(event: KeyboardEvent) {
+    if (visible.length === 0) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       selected = (selected + 1) % visible.length;

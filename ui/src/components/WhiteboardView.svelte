@@ -1198,7 +1198,22 @@
         const list = Array.isArray(data) ? data : (data.shapes ?? []);
         if (!Array.isArray(list)) throw new Error("bad file");
         snapshot();
-        shapes = list.map((shape) => ({ ...shape, id: seq++ }));
+        // New IDs must also be applied to mind-map edge endpoints.
+        const idMap = new Map<number, number>();
+        const imported = list.map((shape) => {
+          const newId = seq++;
+          idMap.set(shape.id, newId);
+          return { ...shape, id: newId };
+        });
+        shapes = imported.map((shape) =>
+          shape.type === "mindedge"
+            ? {
+                ...shape,
+                from: shape.from === undefined ? undefined : (idMap.get(shape.from) ?? shape.from),
+                to: shape.to === undefined ? undefined : (idMap.get(shape.to) ?? shape.to),
+              }
+            : shape,
+        );
         selection = new Set();
         scheduleSave();
         draw();

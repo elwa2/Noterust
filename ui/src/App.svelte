@@ -41,6 +41,12 @@
   let calcOpen = false;
   /** Which tab the calculator opens on. */
   let calcTab: "calc" | "money" = "calc";
+  /** Always choose the tab explicitly: the money view leaves `calcTab` on
+      "money", so a later Ctrl+Shift+C must not silently reopen that tab. */
+  function openCalculator(tab: "calc" | "money" = "calc") {
+    calcTab = tab;
+    calcOpen = true;
+  }
   let themeMedia: MediaQueryList | null = null;
 
   // Drag-and-drop file support.
@@ -303,12 +309,9 @@
     const onKeydown = (event: KeyboardEvent) => handleShortcut(event);
     window.addEventListener("keydown", onKeydown);
 
-    const openCalc = () => (calcOpen = true);
+    const openCalc = () => openCalculator("calc");
     window.addEventListener("noterust:calc", openCalc);
-    const openMoney = () => {
-      calcTab = "money";
-      calcOpen = true;
-    };
+    const openMoney = () => openCalculator("money");
     window.addEventListener("noterust:money", openMoney);
     window.addEventListener("contextmenu", onContextMenu);
 
@@ -467,7 +470,7 @@
     }
     if (ctrl && event.shiftKey && key === "c") {
       event.preventDefault();
-      calcOpen = true;
+      openCalculator("calc");
       return;
     }
     if (ctrl && key === "n") {

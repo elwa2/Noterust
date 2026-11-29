@@ -137,8 +137,16 @@ export function htmlToMarkdown(root: Element): string {
       continue;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) continue;
-    if ((node as Element).getAttribute("contenteditable") === "false") continue;
-    const value = block(node as Element).replace(/\s+$/, "");
+    const element = node as Element;
+    // Images are atomic `contenteditable="false"` blocks, but they still
+    // belong to the note; only helper elements are skipped here.
+    if (
+      element.getAttribute("contenteditable") === "false" &&
+      !element.classList.contains("md-image")
+    ) {
+      continue;
+    }
+    const value = block(element).replace(/\s+$/, "");
     if (value.trim()) blocks.push(value);
   }
   return blocks.join("\n\n");

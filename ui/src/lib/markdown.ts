@@ -78,7 +78,10 @@ function imageMarkup(alt: string, src: string, source: string, options: ImageOpt
   const index = imageIndex;
   imageIndex += 1;
   return (
-    `<span class="md-image" dir="rtl" data-img="${index}" data-w="${width}" data-r="${rotation}" data-src="${source}">` +
+    // The picture is one atomic block: without contenteditable="false" a
+    // newline typed next to it makes the browser split the span and clone the
+    // controls, which then drop below the note.
+    `<span class="md-image" dir="rtl" data-img="${index}" data-w="${width}" data-r="${rotation}" data-src="${source}" contenteditable="false">` +
     `<span class="md-image-frame">` +
     `<img alt="${alt}" src="${src}" loading="lazy"${style ? ` style="${style}"` : ""} />` +
     `<button type="button" class="md-image-delete" data-act="delete-image" title="حذف الصورة" ` +
@@ -158,16 +161,15 @@ export function setImageOptions(source: string, index: number, options: ImageOpt
   const rotation = ((Math.round(options.rotation) % 360) + 360) % 360;
   if (rotation !== 0) parts.push(`r=${rotation}`);
   const suffix = parts.length > 0 ? `{${parts.join(" ")}}` : "";
-  let seen = -1;
-  return source.replace(
-    IMAGE_RE,
-    (match, alt: string, src: string) => {
-      seen += 1;
-      if (seen !== index) return match;
-      const quote = /\s+&quot;[^&]*&quot;/.exec(match)?.[0] ?? "";
-      return `![${alt}](${src}${quote})${suffix}`;
-    },
-  );
+  // Count only images the preview actually renders. `findImages` skips fenced
+  // code, so using IMAGE_RE on the whole note would edit the wrong picture
+  // as soon as a code block contains `![...]` text.
+  const hit = findImages(source)[index];
+  if (!hit) return source;
+  const partsOfImage = /^!\[([^\]]*)\]\(([^)\s]+)(\s+&quot;[^&]*&quot;)?\)/.exec(hit.snippet);
+  if (!partsOfImage) return source;
+  const replacement = `![${partsOfImage[1]}](${partsOfImage[2]}${partsOfImage[3] ?? ""})${suffix}`;
+  return source.slice(0, hit.start) + replacement + source.slice(hit.end);
 }
 
 /** Where a removed image used to sit, so it can be put back exactly. */
@@ -202,15 +204,18 @@ function findImages(source: string): ImageHit[] {
     if (/^```(\S*)\s*$/.test(line)) {
       inFence = !inFence;
     } else if (!inFence) {
+      // Inline code is rendered as <code>, never as a picture. Blank it out
+      // without changing its length so the offsets still point at the source.
+      const scannable = line.replace(/`[^`]+`/g, (code) => " ".repeat(code.length));
       const scanner = new RegExp(IMAGE_RE.source, "g");
       let match: RegExpExecArray | null;
-      while ((match = scanner.exec(line)) !== null) {
+      while ((match = scanner.exec(scannable)) !== null) {
         hits.push({
           lineIndex,
           lineStart,
           start: lineStart + match.index,
           end: lineStart + match.index + match[0].length,
-          snippet: match[0],
+          snippet: line.slice(match.index, match.index + match[0].length),
         });
       }
     }
