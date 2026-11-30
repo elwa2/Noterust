@@ -19,7 +19,7 @@
   import DonutChart from "./DonutChart.svelte";
   import BackButton from "./BackButton.svelte";
   import Icon from "./Icon.svelte";
-  import type { Category, MonthlySummary, TransactionItem } from "../lib/types";
+  import type { Category, CategoryTotal, MonthlySummary, TransactionItem } from "../lib/types";
 
   let year = new Date().getFullYear();
   let month = new Date().getMonth() + 1;
@@ -52,7 +52,7 @@
     .filter((row) => row.kind === "expense")
     .sort((a, b) => b.totalMinor - a.totalMinor)
     .map((row) => ({
-      key: String(row.categoryId ?? row.name),
+      key: categoryKey(row),
       label: row.name,
       value: row.totalMinor,
       color: row.color,
@@ -66,7 +66,7 @@
    * throw while the page draws, which used to leave it stuck on «جارٍ التحميل…».
    */
   $: byDay = summary?.byDay ?? [];
-  $: byCategory = summary?.byCategory ?? [];
+  $: byCategory = mergeByCategory(summary?.byCategory ?? []);
   $: incomeMinor = summary?.incomeMinor ?? 0;
   $: expenseMinor = summary?.expenseMinor ?? 0;
   $: balanceMinor = summary?.balanceMinor ?? 0;
@@ -82,6 +82,28 @@
   $: shownTransactions = kindFilter
     ? transactions.filter((item) => item.kind === kindFilter)
     : transactions;
+
+  /**
+   * One list key per row: two rows can share a name («غير مصنف» exists once for
+   * income and once for expenses), and a keyed `{#each}` with a duplicate key
+   * throws while drawing — which froze this whole page on its first frame.
+   */
+  function categoryKey(row: { categoryId: number | null; kind: string; name: string }): string {
+    return `${row.kind}:${row.categoryId ?? `name:${row.name}`}`;
+  }
+
+  /** Rows of the same category and kind are one row, so keys stay unique. */
+  function mergeByCategory(rows: CategoryTotal[]): CategoryTotal[] {
+    const merged: CategoryTotal[] = [];
+    for (const row of rows) {
+      const found = merged.find(
+        (item) => item.categoryId === row.categoryId && item.kind === row.kind,
+      );
+      if (found) found.totalMinor += row.totalMinor;
+      else merged.push({ ...row });
+    }
+    return merged;
+  }
 
   onMount(() => void load());
 
@@ -375,7 +397,7 @@
                 emptyText="لا مصروفات"
               />
               <ul class="breakdown">
-                {#each byCategory as row (row.categoryId ?? row.name)}
+                {#each byCategory as row (categoryKey(row))}
                   <li>
                     <span class="dot" style="background:{row.color}"></span>
                     <span class="cat-name">{row.name}</span>
