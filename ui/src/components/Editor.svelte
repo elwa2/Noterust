@@ -199,6 +199,12 @@
     /* keeps the move-select in sync with the loaded note */
   }
 
+  /** Saves the note being edited, then closes every open tab in one go. */
+  async function closeAllTabs() {
+    if (dirty) await saveNow();
+    await store.closeAllTabs();
+  }
+
   /** Saves an older note's pending edits before its tab is switched away. */
   async function flushSave(target: Note, text: string) {
     clearTimeout(saveTimer);
@@ -1840,6 +1846,11 @@
         </div>
       {/each}
     </div>
+    {#if $tabs.length > 1}
+      <button class="icon-btn close-all" title="إغلاق كل التابات" on:click={closeAllTabs}>
+        <Icon name="close" size={15} />
+      </button>
+    {/if}
     <button class="icon-btn" title="ملاحظة جديدة (Ctrl+N)" on:click={() => store.createNote()}>＋</button>
   </div>
 
@@ -2372,6 +2383,14 @@
   }
 
   .tab-close:hover {
+    color: var(--danger);
+  }
+
+  .close-all {
+    color: var(--text-faint);
+  }
+
+  .close-all:hover {
     color: var(--danger);
   }
 

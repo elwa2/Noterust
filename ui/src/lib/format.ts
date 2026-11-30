@@ -43,10 +43,22 @@ export function formatNumber(value: number, options: Intl.NumberFormatOptions = 
   const key = `${numerals()}|${JSON.stringify(options)}`;
   let formatter = numberFormats.get(key);
   if (!formatter) {
-    formatter = new Intl.NumberFormat(numerals(), options);
+    try {
+      formatter = new Intl.NumberFormat(numerals(), options);
+    } catch {
+      // An unusable option (a broken currency code, say) must never throw here:
+      // this runs while the UI draws, and a throw would freeze the screen.
+      formatter = new Intl.NumberFormat("en-US");
+    }
     numberFormats.set(key, formatter);
   }
   return formatter.format(value);
+}
+
+/** ISO-4217 code, falling back to `EGP` when settings hold something else. */
+export function currencyCode(value: unknown): string {
+  const text = typeof value === "string" ? value.trim() : "";
+  return /^[A-Za-z]{3}$/.test(text) ? text.toUpperCase() : "EGP";
 }
 
 /** `1545.5` → `1,545.50` — fixed decimals in the chosen numerals. */
@@ -122,7 +134,7 @@ export function displayDigits(value: string | number): string {
 export function money(amountMinor: number, currency = "EGP"): string {
   return formatNumber(amountMinor / 100, {
     style: "currency",
-    currency,
+    currency: currencyCode(currency),
     maximumFractionDigits: 2,
   });
 }

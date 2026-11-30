@@ -335,6 +335,19 @@ export async function closeTab(id: number) {
   void api.stopWatching(id).catch(() => undefined);
 }
 
+/** Closes every open tab at once. */
+export async function closeAllTabs() {
+  const open = get(tabs);
+  if (open.length === 0) return;
+  tabs.set([]);
+  activeTab.set(null);
+  updateWindowTitle(null);
+  saveSession();
+  for (const note of open) {
+    void api.stopWatching(note.id).catch(() => undefined);
+  }
+}
+
 export async function createNote() {
   try {
     const folder = get(view) === "notes" ? get(activeFolder) : null;

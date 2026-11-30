@@ -14,6 +14,7 @@
 
   const STORAGE_KEY = "noterust.code.draft";
   const TAB_KEY = "noterust.code.tab";
+  const WRAP_KEY = "noterust.code.wrap";
 
   const SAMPLE = `/** الصق أي كود هنا: اللغة بتتعرّف لوحدها والتلوين بيشتغل فورًا. */
 const greeting = (name) => {
@@ -36,6 +37,8 @@ console.log(greeting("NoteRust"));`;
   let ready = false;
   /** Both panels stay mounted so the editor and the tools keep their state. */
   let tab: "editor" | "tools" = "editor";
+  /** Long lines wrap instead of scrolling sideways. */
+  let wrap = false;
 
   $: detected = detectLanguage(code);
   $: active = (lang === "auto" ? detected : lang) as LanguageId;
@@ -49,6 +52,7 @@ console.log(greeting("NoteRust"));`;
       if (saved) code = saved;
       const savedTab = localStorage.getItem(TAB_KEY);
       if (savedTab === "editor" || savedTab === "tools") tab = savedTab;
+      wrap = localStorage.getItem(WRAP_KEY) === "true";
     } catch {
       /* storage is optional */
     }
@@ -60,6 +64,17 @@ console.log(greeting("NoteRust"));`;
     clearTimeout(saveTimer);
     clearTimeout(paintTimer);
   });
+
+  /** Wrapping is a reading choice, so it is remembered between runs. */
+  function toggleWrap() {
+    wrap = !wrap;
+    try {
+      localStorage.setItem(WRAP_KEY, wrap ? "true" : "false");
+    } catch {
+      /* storage is optional */
+    }
+    syncScroll();
+  }
 
   function setTab(next: "editor" | "tools") {
     tab = next;
@@ -227,13 +242,20 @@ console.log(greeting("NoteRust"));`;
           <option value={item.id}>{item.label}</option>
         {/each}
       </select>
+      <button
+        class="btn small ghost cl-wrap"
+        class:on={wrap}
+        aria-pressed={wrap}
+        on:click={toggleWrap}
+        title="التفاف الأسطر الطويلة بدل التمرير الأفقي"
+      >التفاف</button>
       <button class="btn small" on:click={loadSample} title="كود تجريبي">مثال</button>
       <button class="btn small" on:click={copyAll} title="نسخ كل الكود">نسخ</button>
       <button class="btn small ghost" on:click={clearCode} title="مسح الكود">مسح</button>
       <span class="cl-saved">{savedAt ? "محفوظ تلقائيًا" : "يُحفظ تلقائيًا"}</span>
     </div>
 
-    <div class="cl-body">
+    <div class="cl-body" class:wrap>
       <div class="cl-gutter" bind:this={gutterEl} aria-hidden="true">
         {#each numbers as number (number)}
           <span>{number}</span>
@@ -250,7 +272,7 @@ console.log(greeting("NoteRust"));`;
           autocapitalize="off"
           autocorrect="off"
           dir="ltr"
-          wrap="off"
+          wrap={wrap ? "soft" : "off"}
           aria-label="محرر الكود"
           placeholder="الصق الكود هنا…"
           on:scroll={syncScroll}
@@ -421,6 +443,34 @@ console.log(greeting("NoteRust"));`;
     display: flex;
     flex: 1;
     min-height: 0;
+    /* Code reads left to right, so the line numbers sit on the left edge even
+       though the page itself is RTL. */
+    direction: ltr;
+  }
+
+  .cl-wrap.on {
+    color: var(--accent);
+    border-color: var(--accent);
+  }
+
+  /*
+    Wrapped lines make the writer taller than the number column, so the numbers
+    are hidden instead of sliding out of step with the code.
+  */
+  .cl-body.wrap .cl-gutter {
+    display: none;
+  }
+
+  /*
+    The coloured copy sits under the transparent textarea, so both must break
+    the line at exactly the same place: same rule on both.
+  */
+  .cl-body.wrap .cl-highlight,
+  .cl-body.wrap .cl-input {
+    white-space: pre-wrap;
+    word-break: break-all;
+    overflow-wrap: anywhere;
+    overflow-x: hidden;
   }
 
   .cl-gutter {
@@ -464,6 +514,9 @@ console.log(greeting("NoteRust"));`;
     white-space: pre;
     word-wrap: normal;
     letter-spacing: 0;
+    /* Same reserved width whether or not a scrollbar is painted, so the coloured
+       copy under the textarea always starts and breaks at the same place. */
+    scrollbar-gutter: stable;
     background: transparent;
     text-align: left;
   }

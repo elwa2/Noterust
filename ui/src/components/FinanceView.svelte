@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { api } from "../lib/api";
   import * as store from "../lib/store";
   import {
     amount,
+    currencyCode,
     displayDigits,
     fromInputDate,
     money,
@@ -27,6 +28,7 @@
   let categories: Category[] = [];
   let kindFilter: "" | "income" | "expense" = "";
   let loading = true;
+  let loadError = "";
 
   let kind: "income" | "expense" = "expense";
   let amountText = "";
@@ -43,7 +45,9 @@
 
   $: monthLabel = monthYear(new Date(year, month - 1, 1).getTime());
   $: monthCategories = categories.filter((category) => category.kind === kind);
-  $: currency = summary?.currency ?? ($settings["default_currency"] ?? "EGP");
+  // A stored value that is not a currency code would make `Intl` throw while
+  // drawing, which froze this whole page on «جارٍ التحميل…».
+  $: currency = currencyCode(summary?.currency ?? $settings["default_currency"]);
   $: categorySegments = (summary?.byCategory ?? [])
     .filter((row) => row.kind === "expense")
     .sort((a, b) => b.totalMinor - a.totalMinor)
@@ -57,10 +61,16 @@
     1,
     ...(summary?.byDay ?? []).map((day) => Math.max(day.incomeMinor, day.expenseMinor)),
   );
-  $: savingsRate =
-    summary && summary.incomeMinor > 0
-      ? Math.round((summary.balanceMinor / summary.incomeMinor) * 100)
-      : null;
+  /**
+   * Aliases for the drawn fields: a payload that misses one of them must not
+   * throw while the page draws, which used to leave it stuck on «جارٍ التحميل…».
+   */
+  $: byDay = summary?.byDay ?? [];
+  $: byCategory = summary?.byCategory ?? [];
+  $: incomeMinor = summary?.incomeMinor ?? 0;
+  $: expenseMinor = summary?.expenseMinor ?? 0;
+  $: balanceMinor = summary?.balanceMinor ?? 0;
+  $: savingsRate = incomeMinor > 0 ? Math.round((balanceMinor / incomeMinor) * 100) : null;
   $: topExpense =
     (summary?.byCategory ?? [])
       .filter((row) => row.kind === "expense")
@@ -75,6 +85,8 @@
 
   onMount(() => void load());
 
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+
   /**
    * Reads the month, its transactions and the categories. Every transaction of
    * the month is fetched, so the list can never drift from the totals because
@@ -82,6 +94,14 @@
    */
   async function load() {
     loading = true;
+    loadError = "";
+    clearTimeout(watchdog);
+    // If the backend never answers, say so instead of spinning forever.
+    watchdog = setTimeout(() => {
+      if (!loading) return;
+      loading = false;
+      loadError = "تأخر تحميل الشهر. جرّب «إعادة المحاولة».";
+    }, 10_000);
     try {
       const from = new Date(year, month - 1, 1).getTime();
       const to = new Date(year, month, 1).getTime();
@@ -91,11 +111,15 @@
         api.listCategories(),
       ]);
     } catch (err) {
-      store.toast(store.errorMessage(err), "error");
+      loadError = store.errorMessage(err);
+      store.toast(loadError, "error");
     } finally {
+      clearTimeout(watchdog);
       loading = false;
     }
   }
+
+  onDestroy(() => clearTimeout(watchdog));
 
   function shiftMonth(delta: number) {
     const date = new Date(year, month - 1 + delta, 1);
@@ -189,7 +213,7 @@
       <div class="cards">
         <div class="stat income">
           <span class="stat-label"><Icon name="importIcon" size={13} /> الدخل</span>
-          <strong>{money(summary.incomeMinor, currency)}</strong>
+          <strong>{money(incomeMinor, currency)}</strong>
           <span class="stat-hint">
             {plural(incomeCategories, {
               zero: "لا توجد فئات دخل",
@@ -203,7 +227,7 @@
         </div>
         <div class="stat expense">
           <span class="stat-label"><Icon name="exportIcon" size={13} /> المصروفات</span>
-          <strong>{money(summary.expenseMinor, currency)}</strong>
+          <strong>{money(expenseMinor, currency)}</strong>
           <span class="stat-hint">
             {plural(expenseCategories, {
               zero: "لا توجد فئات مصروفات",
@@ -215,11 +239,11 @@
             })}
           </span>
         </div>
-        <div class="stat" class:negative={summary.balanceMinor < 0}>
+        <div class="stat" class:negative={balanceMinor < 0}>
           <span class="stat-label"><Icon name="wallet" size={13} /> الصافي</span>
-          <strong>{money(summary.balanceMinor, currency)}</strong>
+          <strong>{money(balanceMinor, currency)}</strong>
           <span class="stat-hint">
-            {summary.balanceMinor < 0 ? "الشهر منتهٍ بعجز" : "دخل ناقص مصروفات"}
+            {balanceMinor < 0 ? "الشهر منتهٍ بعجز" : "دخل ناقص مصروفات"}
           </span>
         </div>
         <div class="stat" class:negative={(savingsRate ?? 0) < 0}>
@@ -234,11 +258,11 @@
       <div class="grid">
         <div class="card">
           <h3>الحركة اليومية</h3>
-          {#if summary.byDay.length === 0}
+          {#if byDay.length === 0}
             <p class="faint">لا معاملات هذا الشهر.</p>
           {:else}
             <div class="chart">
-              {#each summary.byDay as day (day.day)}
+              {#each byDay as day (day.day)}
                 <div class="day-col" title={`يوم ${day.day}`}>
                   <div class="bars">
                     <div class="bar income" style="height:{(day.incomeMinor / maxDay) * 100}%"></div>
@@ -264,20 +288,20 @@
               </span>
             {/if}
           </div>
-          {#if summary.byCategory.length === 0}
+          {#if byCategory.length === 0}
             <p class="faint">لا بيانات بعد.</p>
           {:else}
             <div class="donut-row">
               <DonutChart
                 segments={categorySegments}
                 centerLabel="مصروفات"
-                centerValue={amount(summary.expenseMinor)}
+                centerValue={amount(expenseMinor)}
                 size={148}
                 thickness={20}
                 emptyText="لا مصروفات"
               />
               <ul class="breakdown">
-                {#each summary.byCategory as row (row.categoryId ?? row.name)}
+                {#each byCategory as row (row.categoryId ?? row.name)}
                   <li>
                     <span class="dot" style="background:{row.color}"></span>
                     <span class="cat-name">{row.name}</span>
@@ -379,6 +403,9 @@
           </ul>
         {/if}
       </div>
+    {:else}
+      <p class="error">{loadError || "تعذر تحميل بيانات الشهر."}</p>
+      <button class="btn" on:click={() => load()}>إعادة المحاولة</button>
     {/if}
   </div>
 </section>
