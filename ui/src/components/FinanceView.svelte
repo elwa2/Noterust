@@ -90,13 +90,25 @@
 
   type Read<T> = { ok: true; value: T } | { ok: false; error: string };
 
-  /** Rejects when `promise` has not settled within `ms`. */
-  function timeBoxed<T>(promise: Promise<T>, ms: number): Promise<T> {
+  /**
+   * Rejects when `work` has not finished within `ms`. The call itself is made
+   * inside the guard: a call that fails before it returns a promise used to skip
+   * every timeout, leaving the page on «جارٍ التحميل…» for good.
+   */
+  function timeBoxed<T>(work: () => Promise<T>, ms: number): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(
         () => reject(new Error("لم يصل رد التطبيق على طلب الشهر. جرّب «إعادة المحاولة».")),
         ms,
       );
+      let promise: Promise<T>;
+      try {
+        promise = work();
+      } catch (err) {
+        clearTimeout(timer);
+        reject(err);
+        return;
+      }
       promise.then(
         (value) => {
           clearTimeout(timer);
@@ -111,9 +123,9 @@
   }
 
   /** One backend read: a failure or a timeout becomes a message, never a freeze. */
-  async function read<T>(call: Promise<T>): Promise<Read<T>> {
+  async function read<T>(work: () => Promise<T>): Promise<Read<T>> {
     try {
-      return { ok: true, value: await timeBoxed(call, READ_TIMEOUT_MS) };
+      return { ok: true, value: await timeBoxed(work, READ_TIMEOUT_MS) };
     } catch (err) {
       return { ok: false, error: store.errorMessage(err) };
     }
@@ -124,51 +136,59 @@
    * the month is fetched, so the list can never drift from the totals because
    * of a filter — the «دخل / مصروف» select narrows the rows here, in the view.
    *
-   * The three calls are independent: one lost answer used to leave the whole
-   * page on «جارٍ التحميل…», so each one now reports its own failure and the
-   * totals still draw when only the list or the categories fail.
+   * Each call is time-boxed on its own, and the wait always ends here: whether
+   * the backend answers, fails or never answers, this function clears `loading`.
    */
   let loadToken = 0;
   let loadedOnce = false;
+
+  function readMonth() {
+    const from = new Date(year, month - 1, 1).getTime();
+    const to = new Date(year, month, 1).getTime();
+    return Promise.all([
+      read(() => api.monthlySummary(year, month)),
+      read(() => api.listTransactions(from, to)),
+      read(() => api.listCategories()),
+    ]);
+  }
 
   async function load(): Promise<void> {
     const token = ++loadToken;
     loading = true;
     loadError = "";
-    const fetchMonth = () => {
-      const from = new Date(year, month - 1, 1).getTime();
-      const to = new Date(year, month, 1).getTime();
-      return Promise.all([
-        read(api.monthlySummary(year, month)),
-        read(api.listTransactions(from, to)),
-        read(api.listCategories()),
-      ]);
-    };
-
-    let [summaryRead, transactionsRead, categoriesRead] = await fetchMonth();
-    // The first read of a session can lose its answer while the window is still
-    // starting up; one quiet retry beats showing an error right away.
-    if (!loadedOnce && !summaryRead.ok) {
-      await new Promise((resolve) => setTimeout(resolve, 700));
+    try {
+      let [summaryRead, transactionsRead, categoriesRead] = await readMonth();
+      // A month the user scrolled past must never overwrite the current one.
       if (token !== loadToken) return;
-      [summaryRead, transactionsRead, categoriesRead] = await fetchMonth();
-    }
-    if (token !== loadToken) return;
+      if (!loadedOnce && !summaryRead.ok) {
+        // The first read of a session can lose its answer while the window is
+        // still starting up; one quiet retry beats showing an error right away.
+        await new Promise((resolve) => setTimeout(resolve, 1_200));
+        if (token !== loadToken) return;
+        [summaryRead, transactionsRead, categoriesRead] = await readMonth();
+        if (token !== loadToken) return;
+      }
 
-    if (summaryRead.ok) {
-      summary = summaryRead.value;
-      loadedOnce = true;
-    } else {
-      summary = null;
-      loadError = summaryRead.error;
-    }
-    transactions = transactionsRead.ok ? transactionsRead.value : [];
-    categories = categoriesRead.ok ? categoriesRead.value : [];
-    if (!loadError) {
-      loadError = transactionsRead.ok ? "" : transactionsRead.error;
+      if (summaryRead.ok) {
+        summary = summaryRead.value;
+        loadedOnce = true;
+      } else {
+        summary = null;
+        loadError = summaryRead.error;
+      }
+      if (transactionsRead.ok) transactions = transactionsRead.value;
+      if (categoriesRead.ok) categories = categoriesRead.value;
+      if (!loadError && !transactionsRead.ok) loadError = transactionsRead.error;
       if (!loadError && !categoriesRead.ok) loadError = categoriesRead.error;
+    } catch (err) {
+      // Nothing may leave the page waiting: an unexpected failure becomes text.
+      if (token === loadToken) {
+        summary = null;
+        loadError = store.errorMessage(err);
+      }
+    } finally {
+      if (token === loadToken) loading = false;
     }
-    loading = false;
   }
 
   function shiftMonth(delta: number) {
@@ -257,13 +277,17 @@
   </header>
 
   <div class="scroll content">
-    {#if loading && !summary}
-      <p class="muted">جارٍ التحميل…</p>
-    {:else if summary}
-      <div class="cards">
+    {#if loadError}
+      <p class="error banner">
+        {loadError}
+        <button class="link" on:click={() => void load()}>إعادة المحاولة</button>
+      </p>
+    {/if}
+
+    <div class="cards">
         <div class="stat income">
           <span class="stat-label"><Icon name="importIcon" size={13} /> الدخل</span>
-          <strong>{money(incomeMinor, currency)}</strong>
+          <strong>{summary ? money(incomeMinor, currency) : "—"}</strong>
           <span class="stat-hint">
             {plural(incomeCategories, {
               zero: "لا توجد فئات دخل",
@@ -277,7 +301,7 @@
         </div>
         <div class="stat expense">
           <span class="stat-label"><Icon name="exportIcon" size={13} /> المصروفات</span>
-          <strong>{money(expenseMinor, currency)}</strong>
+          <strong>{summary ? money(expenseMinor, currency) : "—"}</strong>
           <span class="stat-hint">
             {plural(expenseCategories, {
               zero: "لا توجد فئات مصروفات",
@@ -291,7 +315,7 @@
         </div>
         <div class="stat" class:negative={balanceMinor < 0}>
           <span class="stat-label"><Icon name="wallet" size={13} /> الصافي</span>
-          <strong>{money(balanceMinor, currency)}</strong>
+          <strong>{summary ? money(balanceMinor, currency) : "—"}</strong>
           <span class="stat-hint">
             {balanceMinor < 0 ? "الشهر منتهٍ بعجز" : "دخل ناقص مصروفات"}
           </span>
@@ -305,18 +329,11 @@
         </div>
       </div>
 
-      {#if loadError}
-        <p class="error banner">
-          {loadError}
-          <button class="link" on:click={() => void load()}>إعادة المحاولة</button>
-        </p>
-      {/if}
-
       <div class="grid">
         <div class="card">
           <h3>الحركة اليومية</h3>
           {#if byDay.length === 0}
-            <p class="faint">لا معاملات هذا الشهر.</p>
+            <p class="faint">{loading && !summary ? "جارٍ التحميل…" : "لا معاملات هذا الشهر."}</p>
           {:else}
             <div class="chart">
               {#each byDay as day (day.day)}
@@ -346,7 +363,7 @@
             {/if}
           </div>
           {#if byCategory.length === 0}
-            <p class="faint">لا بيانات بعد.</p>
+            <p class="faint">{loading && !summary ? "جارٍ التحميل…" : "لا بيانات بعد."}</p>
           {:else}
             <div class="donut-row">
               <DonutChart
@@ -434,9 +451,11 @@
 
         {#if shownTransactions.length === 0}
           <p class="faint">
-            {transactions.length === 0
-              ? "لا معاملات في هذا الشهر."
-              : "لا معاملات من النوع المحدد في الشهر."}
+            {loading && !summary
+              ? "جارٍ التحميل…"
+              : transactions.length === 0
+                ? "لا معاملات في هذا الشهر."
+                : "لا معاملات من النوع المحدد في الشهر."}
           </p>
         {:else}
           <p class="faint tx-count">{plural(shownTransactions.length, NOUNS.entry)}</p>
@@ -460,10 +479,6 @@
           </ul>
         {/if}
       </div>
-    {:else}
-      <p class="error">{loadError || "تعذر تحميل بيانات الشهر."}</p>
-      <button class="btn" on:click={() => load()}>إعادة المحاولة</button>
-    {/if}
   </div>
 </section>
 
