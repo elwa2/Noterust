@@ -161,11 +161,51 @@ export function loadSession(): Session | null {
   }
 }
 
+/** Storage key for how many tabs come back after the app is closed. */
+const KEEP_TABS_KEY = "noterust.keepTabs";
+
+/**
+ * How many of the most recent tabs reopen after the app is closed — `0` keeps
+ * every tab, `1` keeps only the last one. The note being read is always among
+ * them. The rest are closed with the app instead of piling up next time.
+ */
+export const keepTabsOnClose = writable(1);
+
+try {
+  const saved = Number(localStorage.getItem(KEEP_TABS_KEY));
+  if (Number.isInteger(saved) && saved >= 0 && saved <= 20) keepTabsOnClose.set(saved);
+} catch {
+  /* keep the default */
+}
+
+keepTabsOnClose.subscribe((count) => {
+  try {
+    localStorage.setItem(KEEP_TABS_KEY, String(count));
+  } catch {
+    /* storage blocked: keep the choice for this run */
+  }
+});
+
+/** The tab ids written to the session: the newest `keepTabsOnClose` tabs. */
+function sessionTabIds(list: Note[]): number[] {
+  const keep = get(keepTabsOnClose);
+  const ids = list.map((note) => note.id);
+  if (keep <= 0 || ids.length <= keep) return ids;
+  const kept = ids.slice(ids.length - keep);
+  const active = get(activeTab);
+  // The note being read survives even when it is not one of the newest tabs.
+  if (active !== null && ids.includes(active) && !kept.includes(active)) {
+    kept.shift();
+    kept.push(active);
+  }
+  return ids.filter((id) => kept.includes(id));
+}
+
 export function saveSession() {
   const session: Session = {
     view: get(view),
     folderId: get(activeFolder),
-    tabs: get(tabs).map((note) => note.id),
+    tabs: sessionTabIds(get(tabs)),
     activeTab: get(activeTab),
     sortBy: get(sortBy),
   };
@@ -180,10 +220,15 @@ export async function refreshCounts() {
   counts.set(await api.counts());
 }
 
+/** Orders list refreshes, so a slower older response never wins. */
+let notesRequest = 0;
+
 export async function refreshNotes() {
+  const request = ++notesRequest;
   const query = get(searchQuery).trim();
   if (query.length > 0) {
-    notes.set(await api.searchNotes(query, get(activeFolder)));
+    const hits = await api.searchNotes(query, get(activeFolder));
+    if (request === notesRequest) notes.set(hits);
     return;
   }
   const list = await api.listNotes({
@@ -192,7 +237,7 @@ export async function refreshNotes() {
     sort: get(sortBy),
     limit: 1000,
   });
-  notes.set(list);
+  if (request === notesRequest) notes.set(list);
 }
 
 export async function refreshAll() {

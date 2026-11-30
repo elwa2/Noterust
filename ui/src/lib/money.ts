@@ -6,7 +6,8 @@
  * total as it is. Every number is rendered with Latin digits.
  */
 
-import { parseAmount } from "./format";
+import { evaluate } from "./calc";
+import { formatDecimal, formatInteger, parseAmount, toLatinDigits } from "./format";
 
 /** فئات الأوراق بالجنيه المصري (بدون فئة 1 — الفكة بتتكتب في «مبلغ فكة»). */
 export const NOTE_VALS = [200, 100, 50, 20, 10, 5];
@@ -54,29 +55,49 @@ export interface BreakdownPlan {
   left: number;
 }
 
-/** `1545` → `1,545.00` — Latin digits, always two decimals. */
+/** `1545` → `1,545.00` — always two decimals, in the numerals from settings. */
 export function formatMoney(value: number): string {
-  return value.toLocaleString("en-US", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
+  return formatDecimal(value, 2);
 }
 
 /** `1500` → `1,500` */
 export function formatCount(value: number): string {
-  return value.toLocaleString("en-US");
+  return formatInteger(value);
+}
+
+/** Characters that make a cell a formula instead of a plain number. */
+const OPERATORS = /[+\-*/×÷()]/;
+
+/** True when the typed cell is a formula such as `49.5*2`. */
+export function isExpression(input: string | null): boolean {
+  return input != null && OPERATORS.test(toLatinDigits(input));
+}
+
+/** A typed cell: a plain amount, or a formula worked out on the spot. */
+function parseCell(input: string | null): number | null {
+  if (!isExpression(input)) return parseAmount(input);
+  const value = evaluate(input ?? "");
+  return value === null || !Number.isFinite(value) ? null : value;
+}
+
+/** `49.5*2` → `99` — the formula written as its result, ready to read back. */
+export function settleExpression(input: string | null): string | null {
+  if (!isExpression(input)) return null;
+  const value = parseCell(input);
+  if (value === null) return null;
+  return String(Math.round(value * 1e6) / 1e6);
 }
 
 /** A typed note count: a whole, non-negative number (Arabic digits allowed). */
 export function parseCount(input: string | null): number {
-  const value = parseAmount(input);
+  const value = parseCell(input);
   if (value === null || !Number.isFinite(value)) return 0;
   return Math.max(0, Math.floor(value));
 }
 
 /** A typed amount: never negative (Arabic digits and separators allowed). */
 export function parseMoney(input: string | null): number {
-  const value = parseAmount(input);
+  const value = parseCell(input);
   if (value === null || !Number.isFinite(value)) return 0;
   return Math.max(0, value);
 }

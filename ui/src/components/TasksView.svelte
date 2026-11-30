@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { api } from "../lib/api";
   import * as store from "../lib/store";
-  import { arabicDigits, fromInputDate, NOUNS, plural, relativeDay, toInputDate } from "../lib/format";
+  import { displayDigits, fromInputDate, NOUNS, plural, relativeDay, toInputDate } from "../lib/format";
   import Icon from "./Icon.svelte";
   import DonutChart from "./DonutChart.svelte";
   import BackButton from "./BackButton.svelte";
@@ -169,22 +169,22 @@
     <div class="stats">
       <div class="stat remaining">
         <span class="stat-label"><Icon name="checklist" size={13} /> المتبقية</span>
-        <strong>{arabicDigits(openCount)}</strong>
+        <strong>{displayDigits(openCount)}</strong>
         <span class="stat-hint">{openCount === 0 ? "لا شيء متبقٍ" : "بانتظار الإنجاز"}</span>
       </div>
       <div class="stat">
         <span class="stat-label"><Icon name="calendar" size={13} /> مستحقة اليوم</span>
-        <strong>{arabicDigits(todayCount)}</strong>
+        <strong>{displayDigits(todayCount)}</strong>
         <span class="stat-hint">{todayCount === 0 ? "لا مهام اليوم" : "عليك إنجازها اليوم"}</span>
       </div>
       <div class="stat late">
         <span class="stat-label"><Icon name="alert" size={13} /> المتأخرة</span>
-        <strong>{arabicDigits(overdueCount)}</strong>
+        <strong>{displayDigits(overdueCount)}</strong>
         <span class="stat-hint">{overdueCount === 0 ? "لا تأخير" : "تجاوزت موعدها"}</span>
       </div>
       <div class="stat done">
         <span class="stat-label"><Icon name="check" size={13} /> أُنجزت اليوم</span>
-        <strong>{arabicDigits(doneToday)}</strong>
+        <strong>{displayDigits(doneToday)}</strong>
         <span class="stat-hint">{plural(doneToday, { zero: "لم تنجز شيئاً اليوم", one: "مهمة واحدة", two: "مهمتان", few: "{n} مهام", many: "{n} مهمة", other: "{n} مهمة" })}</span>
       </div>
     </div>
@@ -194,7 +194,7 @@
         <DonutChart
           segments={prioritySegments}
           centerLabel="مهمة مفتوحة"
-          centerValue={arabicDigits(openCount)}
+          centerValue={displayDigits(openCount)}
           size={132}
           thickness={18}
           emptyText="لا مهام مفتوحة"
@@ -204,12 +204,12 @@
             <li>
               <span class="dot" style="background:{segment.color}"></span>
               <span class="legend-name">{segment.label}</span>
-              <span class="legend-count">{arabicDigits(segment.value)}</span>
+              <span class="legend-count">{displayDigits(segment.value)}</span>
             </li>
           {/each}
           <li class="legend-total">
             <span class="legend-name">الإجمالي</span>
-            <span class="legend-count">{arabicDigits(openCount)}</span>
+            <span class="legend-count">{displayDigits(openCount)}</span>
           </li>
         </ul>
       </div>
@@ -256,7 +256,7 @@
       <button class="chip" class:on={filter === "done"} on:click={() => (filter = "done")}>مكتملة</button>
       <button class="chip" class:on={filter === "all"} on:click={() => (filter = "all")}>الكل</button>
       <span class="spacer"></span>
-      <span class="faint">اليوم: {relativeDay(Date.now())} · {arabicDigits(tasks.length)} إجمالاً</span>
+      <span class="faint">اليوم: {relativeDay(Date.now())} · {displayDigits(tasks.length)} إجمالاً</span>
     </div>
 
     {#if loading}

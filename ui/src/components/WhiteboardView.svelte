@@ -3,7 +3,7 @@
   import { get } from "svelte/store";
   import * as store from "../lib/store";
   import { api } from "../lib/api";
-  import { arabicDigits, NOUNS, plural } from "../lib/format";
+  import { displayDigits, NOUNS, plural } from "../lib/format";
   import BackButton from "./BackButton.svelte";
 
   type Tool =
@@ -1374,7 +1374,7 @@
 
     <div class="tool-group">
       <button class="tool" title="تصغير" on:click={() => zoomBy(1 / 1.15)}>−</button>
-      <span class="zoom">{arabicDigits(Math.round(camera.z * 100))}%</span>
+      <span class="zoom">{displayDigits(Math.round(camera.z * 100))}%</span>
       <button class="tool" title="تكبير" on:click={() => zoomBy(1.15)}>+</button>
       <button class="tool" class:on={grid} title="الشبكة" on:click={() => { grid = !grid; scheduleSave(); draw(); }}>▦</button>
     </div>

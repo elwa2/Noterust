@@ -4,7 +4,7 @@
   import { sidebarPrefs, setSidebarCollapsed } from "../lib/sidebarPrefs";
   import * as store from "../lib/store";
   import { view, counts, folders, activeFolder, saveStatus, lastSavedAt } from "../lib/store";
-  import { arabicDigits, shortDay } from "../lib/format";
+  import { displayDigits, shortDay } from "../lib/format";
   import FolderRow from "./FolderRow.svelte";
   import FolderDialog from "./FolderDialog.svelte";
   import Icon from "./Icon.svelte";
@@ -112,7 +112,7 @@
         >
           <span class="icon"><Icon name="notes" /></span>
           <span class="label">كل الملاحظات</span>
-          <span class="badge">{$counts.all ? arabicDigits($counts.all) : ""}</span>
+          <span class="badge">{$counts.all ? displayDigits($counts.all) : ""}</span>
         </button>
       {/if}
 
@@ -139,7 +139,7 @@
         >
           <span class="icon"><Icon name="trash" /></span>
           <span class="label">المحذوفة مؤخراً</span>
-          <span class="badge">{$counts.trash ? arabicDigits($counts.trash) : ""}</span>
+          <span class="badge">{$counts.trash ? displayDigits($counts.trash) : ""}</span>
         </button>
       {/if}
     </section>
@@ -150,7 +150,7 @@
         <button class="item" title="المهام" class:active={$view === "tasks"} on:click={() => store.setView("tasks")}>
           <span class="icon"><Icon name="tasks" /></span>
           <span class="label">المهام</span>
-          <span class="badge">{$counts.tasksOpen ? arabicDigits($counts.tasksOpen) : ""}</span>
+          <span class="badge">{$counts.tasksOpen ? displayDigits($counts.tasksOpen) : ""}</span>
         </button>
       {/if}
       {#if visible("finance")}

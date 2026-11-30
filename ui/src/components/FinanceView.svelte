@@ -4,12 +4,14 @@
   import * as store from "../lib/store";
   import {
     amount,
-    arabicDigits,
+    displayDigits,
     fromInputDate,
     money,
+    monthYear,
     parseAmount,
     plural,
     NOUNS,
+    thousands,
     toInputDate,
   } from "../lib/format";
   import { settings } from "../lib/store";
@@ -39,9 +41,7 @@
   let newCategoryKind: "income" | "expense" = "expense";
   let newCategoryColor = "#e8b830";
 
-  const monthNames = new Intl.DateTimeFormat("ar-EG", { month: "long", year: "numeric" });
-
-  $: monthLabel = monthNames.format(new Date(year, month - 1, 1));
+  $: monthLabel = monthYear(new Date(year, month - 1, 1).getTime());
   $: monthCategories = categories.filter((category) => category.kind === kind);
   $: currency = summary?.currency ?? ($settings["default_currency"] ?? "EGP");
   $: categorySegments = (summary?.byCategory ?? [])
@@ -68,9 +68,18 @@
   $: activeDays = new Set((summary?.byDay ?? []).map((day) => day.day)).size;
   $: incomeCategories = (summary?.byCategory ?? []).filter((row) => row.kind === "income").length;
   $: expenseCategories = (summary?.byCategory ?? []).filter((row) => row.kind === "expense").length;
+  /** The rows the list shows: the whole month, narrowed by the filter select. */
+  $: shownTransactions = kindFilter
+    ? transactions.filter((item) => item.kind === kindFilter)
+    : transactions;
 
   onMount(() => void load());
 
+  /**
+   * Reads the month, its transactions and the categories. Every transaction of
+   * the month is fetched, so the list can never drift from the totals because
+   * of a filter — the «دخل / مصروف» select narrows the rows here, in the view.
+   */
   async function load() {
     loading = true;
     try {
@@ -78,7 +87,7 @@
       const to = new Date(year, month, 1).getTime();
       [summary, transactions, categories] = await Promise.all([
         api.monthlySummary(year, month),
-        api.listTransactions(from, to, kindFilter || undefined),
+        api.listTransactions(from, to),
         api.listCategories(),
       ]);
     } catch (err) {
@@ -155,7 +164,7 @@
   }
 
   function dayOf(millis: number): string {
-    return arabicDigits(new Date(millis).getDate());
+    return displayDigits(new Date(millis).getDate());
   }
 </script>
 
@@ -215,7 +224,7 @@
         </div>
         <div class="stat" class:negative={(savingsRate ?? 0) < 0}>
           <span class="stat-label"><Icon name="sparkle" size={13} /> معدل الادخار</span>
-          <strong>{savingsRate === null ? "—" : `${arabicDigits(savingsRate)}٪`}</strong>
+          <strong>{savingsRate === null ? "—" : `${displayDigits(savingsRate)}٪`}</strong>
           <span class="stat-hint">
             {savingsRate === null ? "لا يوجد دخل هذا الشهر" : "من إجمالي الدخل"}
           </span>
@@ -235,7 +244,7 @@
                     <div class="bar income" style="height:{(day.incomeMinor / maxDay) * 100}%"></div>
                     <div class="bar expense" style="height:{(day.expenseMinor / maxDay) * 100}%"></div>
                   </div>
-                  <span class="day-label">{arabicDigits(day.day)}</span>
+                  <span class="day-label">{displayDigits(day.day)}</span>
                 </div>
               {/each}
             </div>
@@ -295,6 +304,7 @@
             bind:value={amountText}
             inputmode="decimal"
             dir="auto"
+            use:thousands
           />
           <select bind:value={categoryId} title="الفئة">
             <option value="">بدون فئة</option>
@@ -329,9 +339,9 @@
                   <div class="list-head">
           <h3>المعاملات</h3>
           <span class="faint tx-count">
-            {activeDays === 0 ? "لا أيام نشطة" : `${arabicDigits(activeDays)} يوم نشط`}
+            {activeDays === 0 ? "لا أيام نشطة" : `${displayDigits(activeDays)} يوم نشط`}
           </span>
-          <select bind:value={kindFilter} on:change={() => load()}>
+          <select bind:value={kindFilter}>
             <option value="">الكل</option>
             <option value="income">دخل</option>
             <option value="expense">مصروف</option>
@@ -341,12 +351,16 @@
           </button>
         </div>
 
-        {#if transactions.length === 0}
-          <p class="faint">لا معاملات في هذا الشهر.</p>
+        {#if shownTransactions.length === 0}
+          <p class="faint">
+            {transactions.length === 0
+              ? "لا معاملات في هذا الشهر."
+              : "لا معاملات من النوع المحدد في الشهر."}
+          </p>
         {:else}
-          <p class="faint tx-count">{plural(transactions.length, NOUNS.entry)}</p>
+          <p class="faint tx-count">{plural(shownTransactions.length, NOUNS.entry)}</p>
           <ul class="txns">
-            {#each transactions as item (item.id)}
+            {#each shownTransactions as item (item.id)}
               <li>
                 <span class="txn-day">{dayOf(item.occurredAt)}</span>
                 <span class="dot" style="background:{item.categoryColor ?? 'var(--border-strong)'}"></span>

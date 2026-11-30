@@ -1,3 +1,5 @@
+import { formatNumber } from "./format";
+
 /* A tiny, dependency-free arithmetic evaluator for the calculator.
    Supports + - * / and parentheses, Arabic-Indic digits, × ÷ and Arabic
    decimal separators. Never uses `eval`, so pasted text cannot run code. */
@@ -22,9 +24,24 @@ function normalize(input: string): string {
   return out.trim().replace(/=+$/, "").trim();
 }
 
+/**
+ * Drops operators left dangling at the end, so «9800+200+600+» counts as the
+ * sum written so far instead of an error — the calculator treats the missing
+ * last number like pressing `=`.
+ */
+function dropTrailingOperators(source: string): string {
+  let text = source.trimEnd();
+  for (;;) {
+    const last = text[text.length - 1];
+    if (last !== "+" && last !== "-" && last !== "*" && last !== "/" && last !== "(") break;
+    text = text.slice(0, -1).trimEnd();
+  }
+  return text;
+}
+
 /** Returns the numeric value of an expression, or `null` when it is invalid. */
 export function evaluate(input: string): number | null {
-  const src = normalize(input);
+  const src = dropTrailingOperators(normalize(input));
   if (!src) return null;
 
   let index = 0;
@@ -105,10 +122,8 @@ export function evaluate(input: string): number | null {
   return Math.abs(value) < 1e15 ? value : null;
 }
 
-const resultFormatter = new Intl.NumberFormat("en-US", { maximumFractionDigits: 8 });
-
-/** `1545` or `1,545` — rounded to 8 decimals with Latin digits. */
+/** `1545` or `1,545` — rounded to 8 decimals, in the numerals from settings. */
 export function formatResult(value: number): string {
   const rounded = Math.round(value * 1e8) / 1e8;
-  return resultFormatter.format(rounded);
+  return formatNumber(rounded, { maximumFractionDigits: 8 });
 }

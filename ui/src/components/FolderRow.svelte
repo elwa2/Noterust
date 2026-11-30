@@ -1,6 +1,6 @@
 <script lang="ts">
   import { createEventDispatcher } from "svelte";
-  import { arabicDigits } from "../lib/format";
+  import { displayDigits } from "../lib/format";
   import type { FolderNode } from "../lib/types";
   import Self from "./FolderRow.svelte";
   import Icon from "./Icon.svelte";
@@ -61,7 +61,7 @@
   {/if}
   <span class="icon" style="color:{folder.color}">{folder.icon}</span>
   <span class="label">{folder.name}</span>
-  <span class="badge">{folder.noteCount ? arabicDigits(folder.noteCount) : ""}</span>
+  <span class="badge">{folder.noteCount ? displayDigits(folder.noteCount) : ""}</span>
 </button>
 
 {#if expanded}

@@ -1,26 +1,84 @@
 <script lang="ts">
-  import { arabicDigits, fileSize } from "../lib/format";
+  import { onDestroy } from "svelte";
+  import { displayDigits } from "../lib/format";
   import type { Note } from "../lib/types";
 
   export let content = "";
   export let note: Note | null = null;
   export let wrap = true;
 
-  $: words = countWords(content);
-  $: chars = content.length;
-  $: lines = content.length === 0 ? 1 : content.split("\n").length;
+  let words = 0;
+  let chars = 0;
+  let lines = 1;
+  let measureTimer: ReturnType<typeof setTimeout> | undefined;
 
-  function countWords(text: string): number {
-    const trimmed = text.trim();
-    if (!trimmed) return 0;
-    return trimmed.split(/\s+/).length;
+  /** Notes longer than this are measured a beat after typing stops. */
+  const LIVE_LIMIT = 20_000;
+
+  /** Whitespace that separates words, so the count matches a `split(/\s+/)`. */
+  function isSpace(code: number): boolean {
+    return (
+      code === 32 ||
+      code === 9 ||
+      code === 10 ||
+      code === 11 ||
+      code === 12 ||
+      code === 13 ||
+      code === 0x00a0 ||
+      code === 0x1680 ||
+      (code >= 0x2000 && code <= 0x200a) ||
+      code === 0x2028 ||
+      code === 0x2029 ||
+      code === 0x202f ||
+      code === 0x205f ||
+      code === 0x3000
+    );
   }
+
+  /**
+   * Counts words, characters and lines in one pass over the text. The old
+   * version split the whole note into arrays on every keystroke, which is what
+   * made long notes feel heavy while typing.
+   */
+  function measure(text: string) {
+    let wordCount = 0;
+    let lineCount = 1;
+    let inWord = false;
+    for (let index = 0; index < text.length; index += 1) {
+      const code = text.charCodeAt(index);
+      if (code === 10) lineCount += 1;
+      if (isSpace(code)) {
+        inWord = false;
+      } else if (!inWord) {
+        inWord = true;
+        wordCount += 1;
+      }
+    }
+    words = wordCount;
+    chars = text.length;
+    lines = lineCount;
+  }
+
+  /** Small notes are measured at once; big ones after a short pause. */
+  function scheduleMeasure(text: string) {
+    if (text.length <= LIVE_LIMIT) {
+      clearTimeout(measureTimer);
+      measure(text);
+      return;
+    }
+    clearTimeout(measureTimer);
+    measureTimer = setTimeout(() => measure(text), 250);
+  }
+
+  $: scheduleMeasure(content);
+
+  onDestroy(() => clearTimeout(measureTimer));
 </script>
 
 <footer class="status">
-  <span title="عدد الكلمات">{arabicDigits(words)} كلمة</span>
-  <span title="عدد الأحرف">{arabicDigits(chars)} حرف</span>
-  <span title="عدد الأسطر">{arabicDigits(lines)} سطر</span>
+  <span title="عدد الكلمات">{displayDigits(words)} كلمة</span>
+  <span title="عدد الأحرف">{displayDigits(chars)} حرف</span>
+  <span title="عدد الأسطر">{displayDigits(lines)} سطر</span>
   <span class="spacer"></span>
   {#if note?.sourcePath}
     <span class="chip" title={note.sourcePath}>📄 {note.encoding ?? "UTF-8"}</span>

@@ -2,7 +2,7 @@
   import { onDestroy, onMount, tick } from "svelte";
   import { api } from "../lib/api";
   import * as store from "../lib/store";
-  import { arabicDateTime, arabicDigits, plural, NOUNS, relativeDay } from "../lib/format";
+  import { arabicDateTime, displayDigits, plural, NOUNS, relativeDay } from "../lib/format";
   import Icon from "./Icon.svelte";
   import BackButton from "./BackButton.svelte";
   import type { Snippet } from "../lib/types";
@@ -318,7 +318,7 @@
           aria-selected={tab === "code"}
           on:click={() => void setTab("code")}
         >
-          الأكواد <span class="count">{arabicDigits(codeCount)}</span>
+          الأكواد <span class="count">{displayDigits(codeCount)}</span>
         </button>
         <button
           class="tab"
@@ -327,7 +327,7 @@
           aria-selected={tab === "prompt"}
           on:click={() => void setTab("prompt")}
         >
-          البرومبتات <span class="count">{arabicDigits(promptCount)}</span>
+          البرومبتات <span class="count">{displayDigits(promptCount)}</span>
         </button>
       </div>
 
@@ -517,7 +517,7 @@
             {/if}
             {#each visible as item, index (item.id)}
               <tr class:code={item.kind === "code"} class:prompt={item.kind === "prompt"}>
-                <td class="col-num num">{arabicDigits(index + 1)}</td>
+                <td class="col-num num">{displayDigits(index + 1)}</td>
                 <td class="col-kind">
                   <span class="kind-label" class:prompt={item.kind === "prompt"}>
                     <Icon name={item.kind === "prompt" ? "prompt" : "code"} size={11} />

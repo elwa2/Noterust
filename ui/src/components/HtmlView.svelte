@@ -2,7 +2,7 @@
   import { onDestroy, onMount } from "svelte";
   import { toast } from "../lib/store";
   import { api } from "../lib/api";
-  import { arabicDigits } from "../lib/format";
+  import { displayDigits } from "../lib/format";
   import { previewFrameUrl } from "../lib/preview";
   import Icon from "./Icon.svelte";
   import BackButton from "./BackButton.svelte";
@@ -180,7 +180,7 @@
   }
 
   function formatSize(value: string): string {
-    return `${arabicDigits(value.length)} حرفاً`;
+    return `${displayDigits(value.length)} حرفاً`;
   }
 </script>
 

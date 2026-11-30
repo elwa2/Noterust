@@ -1,28 +1,89 @@
-/* Arabic-Indic formatting helpers. `ar-EG` gives ٠١٢٣ digits natively. */
+/* Arabic-friendly formatting helpers: Arabic month names everywhere, and the
+   digits the user picked in settings — Latin by default, `٠١٢٣` on request. */
 
-const dateTime = new Intl.DateTimeFormat("ar-EG", {
-  day: "numeric",
-  month: "long",
-  year: "numeric",
-});
+export type DigitStyle = "latin" | "arabic";
 
-const timeOnly = new Intl.DateTimeFormat("ar-EG", {
-  hour: "2-digit",
-  minute: "2-digit",
-  hour12: false,
-});
+/** Storage key for the chosen numerals. */
+const DIGITS_KEY = "noterust.digits";
 
-const shortDate = new Intl.DateTimeFormat("ar-EG", {
-  day: "numeric",
-  month: "short",
-});
+/** Latin digits unless settings say otherwise. */
+let digitStyle: DigitStyle = "latin";
 
-/** `٢٣ نوفمبر ٢٠٢٦ في ٢:١١ م` */
+try {
+  if (localStorage.getItem(DIGITS_KEY) === "arabic") digitStyle = "arabic";
+} catch {
+  /* storage blocked: keep Latin digits */
+}
+
+export function getDigitStyle(): DigitStyle {
+  return digitStyle;
+}
+
+/** Picks the numerals every formatter uses; the window is reloaded afterwards. */
+export function setDigitStyle(style: DigitStyle) {
+  const next: DigitStyle = style === "arabic" ? "arabic" : "latin";
+  if (next === digitStyle) return;
+  digitStyle = next;
+  try {
+    localStorage.setItem(DIGITS_KEY, next);
+  } catch {
+    /* keep it for this run */
+  }
+}
+
+/** `ar-EG` keeps the Arabic month names; `-u-nu-latn` swaps in Latin digits. */
+function numerals(): string {
+  return digitStyle === "arabic" ? "ar-EG" : "ar-EG-u-nu-latn";
+}
+
+const numberFormats = new Map<string, Intl.NumberFormat>();
+
+/** A number in the chosen numerals; `options` are the usual `Intl` ones. */
+export function formatNumber(value: number, options: Intl.NumberFormatOptions = {}): string {
+  const key = `${numerals()}|${JSON.stringify(options)}`;
+  let formatter = numberFormats.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(numerals(), options);
+    numberFormats.set(key, formatter);
+  }
+  return formatter.format(value);
+}
+
+/** `1545.5` → `1,545.50` — fixed decimals in the chosen numerals. */
+export function formatDecimal(value: number, digits = 2): string {
+  return formatNumber(value, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+/** `1500` → `1,500` — a grouped integer in the chosen numerals. */
+export function formatInteger(value: number): string {
+  return formatNumber(value, { maximumFractionDigits: 0 });
+}
+
+const dateFormats = new Map<string, Intl.DateTimeFormat>();
+
+function dateFormat(options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  const key = `${numerals()}|${JSON.stringify(options)}`;
+  let formatter = dateFormats.get(key);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(numerals(), options);
+    dateFormats.set(key, formatter);
+  }
+  return formatter;
+}
+
+/** `٢٣ نوفمبر ٢٠٢٦ في ٢:١١` — Date and time in Arabic, digits as chosen. */
 export function arabicDateTime(millis: number): string {
   if (!millis) return "";
   const date = new Date(millis);
-  const time = timeOnly.format(date).replace(/\s/g, " ");
-  return `${dateTime.format(date)} في ${time}`;
+  const time = dateFormat({ hour: "2-digit", minute: "2-digit", hour12: false })
+    .format(date)
+    .replace(/\s/g, " ");
+  return `${dateFormat({ day: "numeric", month: "long", year: "numeric" }).format(date)} في ${time}`;
+}
+
+/** `نوفمبر ٢٠٢٦` — the month header of the finance view. */
+export function monthYear(millis: number): string {
+  return dateFormat({ month: "long", year: "numeric" }).format(millis);
 }
 
 export function shortDay(millis: number): string {
@@ -33,8 +94,8 @@ export function shortDay(millis: number): string {
     date.getFullYear() === now.getFullYear() &&
     date.getMonth() === now.getMonth() &&
     date.getDate() === now.getDate();
-  if (sameDay) return timeOnly.format(date);
-  return shortDate.format(date);
+  if (sameDay) return dateFormat({ hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
+  return dateFormat({ day: "numeric", month: "short" }).format(date);
 }
 
 /** Bucket label used by the note list grouping. */
@@ -49,37 +110,32 @@ export function dateGroup(millis: number): string {
   return "أقدم";
 }
 
-/** Converts ASCII digits to Arabic-Indic digits. */
-export function arabicDigits(value: string | number): string {
-  return String(value).replace(/[0-9]/g, (digit) => "٠١٢٣٤٥٦٧٨٩"[Number(digit)]);
+/** Digits in the style picked in settings: `١٢٣` in Arabic, `123` by default. */
+export function displayDigits(value: string | number): string {
+  const text = String(value);
+  return digitStyle === "arabic"
+    ? text.replace(/[0-9]/g, (digit) => "٠١٢٣٤٥٦٧٨٩"[Number(digit)])
+    : text.replace(/[٠-٩]/g, (digit) => String(digit.charCodeAt(0) - 0x0660));
 }
 
-const moneyFormatters = new Map<string, Intl.NumberFormat>();
-
-/** `٥٠٠٫٠٠ ج.م.‏` from 50000 piastres. */
+/** `500.00 ج.م.` from 50000 piastres. */
 export function money(amountMinor: number, currency = "EGP"): string {
-  const key = currency;
-  let formatter = moneyFormatters.get(key);
-  if (!formatter) {
-    formatter = new Intl.NumberFormat("ar-EG", {
-      style: "currency",
-      currency,
-      maximumFractionDigits: 2,
-    });
-    moneyFormatters.set(key, formatter);
-  }
-  return formatter.format(amountMinor / 100);
+  return formatNumber(amountMinor / 100, {
+    style: "currency",
+    currency,
+    maximumFractionDigits: 2,
+  });
 }
 
 /** Plain amount without the currency symbol. */
 export function amount(amountMinor: number): string {
-  return new Intl.NumberFormat("ar-EG", { maximumFractionDigits: 2 }).format(amountMinor / 100);
+  return formatNumber(amountMinor / 100, { maximumFractionDigits: 2 });
 }
 
 export function fileSize(bytes: number): string {
-  if (bytes < 1024) return `${arabicDigits(bytes)} بايت`;
-  if (bytes < 1024 * 1024) return `${arabicDigits((bytes / 1024).toFixed(1))} ك.ب`;
-  return `${arabicDigits((bytes / 1024 / 1024).toFixed(1))} م.ب`;
+  if (bytes < 1024) return `${displayDigits(bytes)} بايت`;
+  if (bytes < 1024 * 1024) return `${displayDigits((bytes / 1024).toFixed(1))} ك.ب`;
+  return `${displayDigits((bytes / 1024 / 1024).toFixed(1))} م.ب`;
 }
 
 /** `yyyy-mm-dd` for `<input type="date">`. */
@@ -103,14 +159,10 @@ export function todayStamp(): string {
   return arabicDateTime(Date.now());
 }
 
-const intFormatter = new Intl.NumberFormat("ar-EG", { maximumFractionDigits: 0 });
-
-/** `١٬٢٥٠` — grouped integer with Arabic-Indic digits. */
+/** `١٬٢٥٠` / `1,250` — grouped integer in the chosen numerals. */
 export function fmtInt(value: number): string {
-  return intFormatter.format(value);
+  return formatInteger(value);
 }
-
-const weekdayFormatter = new Intl.DateTimeFormat("ar-EG", { weekday: "long" });
 
 /** `اليوم` / `أمس` / weekday within a week / short date. */
 export function relativeDay(millis: number): string {
@@ -123,9 +175,9 @@ export function relativeDay(millis: number): string {
   if (diff === 0) return "اليوم";
   if (diff === -1) return "أمس";
   if (diff === 1) return "غدًا";
-  if (diff > 1 && diff < 7) return weekdayFormatter.format(date);
-  if (diff < -1 && diff > -7) return weekdayFormatter.format(date);
-  return shortDate.format(date);
+  if (diff > 1 && diff < 7) return dateFormat({ weekday: "long" }).format(date);
+  if (diff < -1 && diff > -7) return dateFormat({ weekday: "long" }).format(date);
+  return dateFormat({ day: "numeric", month: "short" }).format(date);
 }
 
 /** Compact timestamp for list rows: time today, «أمس», weekday, then date. */
@@ -137,7 +189,7 @@ export function listTime(millis: number): string {
     date.getFullYear() === now.getFullYear() &&
     date.getMonth() === now.getMonth() &&
     date.getDate() === now.getDate();
-  if (sameDay) return timeOnly.format(date);
+  if (sameDay) return dateFormat({ hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
   return relativeDay(millis);
 }
 
@@ -235,6 +287,67 @@ export function toLatinDigits(value: string): string {
   return value
     .replace(/[٠-٩]/g, (digit) => String(digit.charCodeAt(0) - 0x0660))
     .replace(/[۰-۹]/g, (digit) => String(digit.charCodeAt(0) - 0x06f0));
+}
+
+export interface GroupedInput {
+  text: string;
+  caret: number;
+}
+
+/**
+ * Adds the thousands comma to a number being typed — `20000` → `20,000` — and
+ * says where the caret belongs afterwards. Returns null for anything that is
+ * not a plain Latin-digit number (a formula, or Arabic-Indic digits), so those
+ * keep the text the user wrote.
+ */
+export function groupTyped(raw: string, caret: number): GroupedInput | null {
+  if (/[+\-*/×÷()]/.test(raw)) return null;
+  const text = raw
+    .replace(/[\s\u00a0\u200e\u200f\u061c]/g, "")
+    // A comma is always the grouping this function adds, never a decimal point:
+    // removing a digit from «20,000» must stay two thousand, not twenty.
+    .replace(/,/g, "");
+  const match = /^(-?)(\d+)(?:[.٫](\d*))?$/.exec(text);
+  if (!match) return null;
+  const digitsBefore = (raw.slice(0, caret).match(/\d/g) ?? []).length;
+  const whole = match[2].replace(/^0+(?=\d)/, "");
+  const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const next = `${match[1]}${grouped}${match[3] === undefined ? "" : `.${match[3]}`}`;
+  let position = 0;
+  for (let seen = 0; digitsBefore > 0 && position < next.length; position += 1) {
+    if (next[position] >= "0" && next[position] <= "9") {
+      seen += 1;
+      if (seen === digitsBefore) {
+        position += 1;
+        break;
+      }
+    }
+  }
+  return { text: next, caret: Math.min(position, next.length) };
+}
+
+/** `<input use:thousands>` — groups the number with commas while it is typed. */
+export function thousands(node: HTMLInputElement) {
+  let handled = "";
+  const onInput = () => {
+    if (node.value === handled) return;
+    const grouped = groupTyped(node.value, node.selectionStart ?? node.value.length);
+    if (!grouped || grouped.text === node.value) {
+      handled = node.value;
+      return;
+    }
+    handled = grouped.text;
+    node.value = grouped.text;
+    node.setSelectionRange(grouped.caret, grouped.caret);
+    // Let `bind:value` see the rewritten text.
+    node.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  node.addEventListener("input", onInput);
+  return {
+    destroy() {
+      node.removeEventListener("input", onInput);
+    },
+  };
 }
 
 /**

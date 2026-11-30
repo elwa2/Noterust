@@ -399,9 +399,13 @@
     saveTimer = setTimeout(() => void saveNow(), 500);
   }
 
+  /**
+   * The list is rebuilt from a fresh query, which reads every note body, so it
+   * waits until typing has really stopped instead of firing between pauses.
+   */
   function scheduleListRefresh() {
     clearTimeout(listTimer);
-    listTimer = setTimeout(() => void store.refreshNotes(), 900);
+    listTimer = setTimeout(() => void store.refreshNotes(), 2000);
   }
 
   function applySavedNote(updated: Note) {
@@ -1107,6 +1111,8 @@
 
   /** Loads every `noteimg://` file the note references, once per file. */
   async function loadNoteImages(text: string) {
+    // Runs on every keystroke: notes without pictures must cost almost nothing.
+    if (!text.includes("noteimg://")) return;
     const names = new Set<string>();
     for (const match of text.matchAll(/!\[[^\]]*\]\(noteimg:\/\/([^)\s]+)/g)) {
       names.add(match[1]);

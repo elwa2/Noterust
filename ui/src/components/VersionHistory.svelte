@@ -2,7 +2,7 @@
   import { createEventDispatcher, onMount } from "svelte";
   import { api } from "../lib/api";
   import * as store from "../lib/store";
-  import { arabicDateTime, arabicDigits } from "../lib/format";
+  import { arabicDateTime, displayDigits } from "../lib/format";
   import Modal from "./Modal.svelte";
   import type { Note, NoteVersion } from "../lib/types";
 
@@ -55,7 +55,7 @@
             on:click={() => (selected = version)}
           >
             <span class="when">{arabicDateTime(version.savedAt)}</span>
-            <span class="meta">{arabicDigits(version.content.length)} حرف</span>
+            <span class="meta">{displayDigits(version.content.length)} حرف</span>
           </button>
         {/each}
       </div>

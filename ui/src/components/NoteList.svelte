@@ -10,7 +10,7 @@
     loading,
   } from "../lib/store";
   import { api } from "../lib/api";
-  import { arabicDigits, dateGroup, listTime, NOUNS, plural } from "../lib/format";
+  import { displayDigits, dateGroup, listTime, NOUNS, plural } from "../lib/format";
   import Icon from "./Icon.svelte";
   import type { NoteSummary, SearchHit } from "../lib/types";
 
@@ -244,7 +244,7 @@
               <button class="link" on:click={(event) => restore(note, event)}>استرجاع</button>
               <button class="link danger" on:click={(event) => deleteForever(note, event)}>حذف</button>
             {:else}
-              <span class="words">{arabicDigits(note.wordCount)} كلمة</span>
+              <span class="words">{displayDigits(note.wordCount)} كلمة</span>
             {/if}
           </div>
         </article>

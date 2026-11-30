@@ -3,8 +3,17 @@
   import { getVersion } from "@tauri-apps/api/app";
   import { api } from "../lib/api";
   import * as store from "../lib/store";
-  import { settings } from "../lib/store";
-  import { arabicDigits, arabicDateTime, CURRENCIES, fileSize, NOUNS, plural } from "../lib/format";
+  import { keepTabsOnClose, settings } from "../lib/store";
+  import {
+    arabicDateTime,
+    CURRENCIES,
+    displayDigits,
+    fileSize,
+    getDigitStyle,
+    NOUNS,
+    plural,
+    setDigitStyle,
+  } from "../lib/format";
   import BackButton from "./BackButton.svelte";
   import {
     SIDEBAR_ITEMS,
@@ -23,6 +32,8 @@
   let defaultEditor = false;
   let autostart = false;
   let appVersion = "";
+  /** «latin» or «arabic» — the numerals of every number in the app. */
+  let digitStyle = getDigitStyle();
 
   $: theme = $settings["theme"] ?? "dark";
   $: fontFamily = $settings["font_family"] ?? "Cairo";
@@ -61,6 +72,22 @@
 
   async function applyFontSize() {
     await save("font_size", String(fontSize));
+  }
+
+  /**
+   * Numerals are baked into every formatted value, so the window is reloaded to
+   * repaint the whole interface with the new style.
+   */
+  function changeDigits(style: string) {
+    if (style === getDigitStyle()) return;
+    setDigitStyle(style === "arabic" ? "arabic" : "latin");
+    location.reload();
+  }
+
+  /** Stores the kept tab count and rewrites the session right away. */
+  function setKeepTabs(count: number) {
+    keepTabsOnClose.set(count);
+    store.saveSession();
   }
 
   /** Number inputs: clamp into range and write the clamped value back to the field. */
@@ -139,7 +166,7 @@
     try {
       const stats = await api.importDialog(currentFolderId());
       if (stats) {
-        store.toast(`تم استيراد ${arabicDigits(stats.notes)} ملف`);
+        store.toast(`تم استيراد ${displayDigits(stats.notes)} ملف`);
         await store.refreshAll();
       }
     } catch (error) {
@@ -151,7 +178,7 @@
     try {
       const stats = await api.importFolderDialog(currentFolderId());
       if (stats) {
-        store.toast(`تم استيراد ${arabicDigits(stats.notes)} ملف`);
+        store.toast(`تم استيراد ${displayDigits(stats.notes)} ملف`);
         await store.refreshAll();
       }
     } catch (error) {
@@ -238,6 +265,18 @@
           </div>
 
           <div class="row-field">
+            <label for="digits">الأرقام</label>
+            <select
+              id="digits"
+              value={digitStyle}
+              on:change={(event) => changeDigits((event.currentTarget as HTMLSelectElement).value)}
+            >
+              <option value="latin">إنجليزي (123)</option>
+              <option value="arabic">عربي (٠١٢٣)</option>
+            </select>
+          </div>
+
+          <div class="row-field">
             <label for="font-family">الخط</label>
             <select
               id="font-family"
@@ -253,7 +292,7 @@
           </div>
 
           <div class="row-field">
-            <label for="font-size">حجم الخط: {arabicDigits(fontSize)}</label>
+            <label for="font-size">حجم الخط: {displayDigits(fontSize)}</label>
             <input
               id="font-size"
               type="range"
@@ -286,6 +325,29 @@
               on:change={(event) => save("word_wrap", (event.currentTarget as HTMLInputElement).checked ? "true" : "false")}
             />
           </div>
+        </div>
+
+        <div class="card">
+          <h3>التبويبات</h3>
+          <div class="row-field">
+            <label for="keep-tabs">التبويبات اللي تفضل مفتوحة بعد إغلاق التطبيق</label>
+            <select
+              id="keep-tabs"
+              value={String($keepTabsOnClose)}
+              on:change={(event) =>
+                setKeepTabs(Number((event.currentTarget as HTMLSelectElement).value))}
+            >
+              <option value="1">آخر تبويب واحد</option>
+              <option value="2">آخر تبويبين</option>
+              <option value="3">آخر ٣ تبويبات</option>
+              <option value="5">آخر ٥ تبويبات</option>
+              <option value="0">كل التبويبات</option>
+            </select>
+          </div>
+          <p class="faint">
+            باقي التبويبات بتتقفل مع التطبيق بدل ما ترجع تفتح لوحدها في المرة الجاية، والتبويب اللي
+            انت واقف عليه بيفضل دائمًا من ضمن المفتوحين.
+          </p>
         </div>
 
         <div class="card">
@@ -325,7 +387,7 @@
                 save("trash_retention_days", (event.currentTarget as HTMLSelectElement).value)}
             >
               {#if !["7", "15", "30", "60", "90"].includes(retention)}
-                <option value={retention}>{arabicDigits(retention)} يوم</option>
+                <option value={retention}>{displayDigits(retention)} يوم</option>
               {/if}
               <option value="7">٧ أيام</option>
               <option value="15">١٥ يومًا</option>
@@ -451,7 +513,7 @@
             جهازك.
           </p>
           <p class="faint">
-            الإصدار {appVersion ? arabicDigits(appVersion) : "—"} · يتطلب WebView2 (مضمّن في
+            الإصدار {appVersion ? displayDigits(appVersion) : "—"} · يتطلب WebView2 (مضمّن في
             ويندوز ١٠ و١١).
           </p>
         </div>

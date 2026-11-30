@@ -9,8 +9,10 @@
     packTotal,
     parseCount,
     parseMoney,
+    settleExpression,
   } from "../lib/money";
   import type { BreakdownPlan } from "../lib/money";
+  import { groupTyped, thousands } from "../lib/format";
 
   /** Typed bundle counts, in `NOTE_VALS` order — one رابطة = 5 باكوهات. */
   let bundleCounts: string[] = [];
@@ -64,6 +66,7 @@
   function onEnter(event: KeyboardEvent, column: "bundles" | "packs" | "notes", index: number) {
     if (event.key !== "Enter") return;
     event.preventDefault();
+    settleCount(column, index);
     const next = document.getElementById(`cc-${column}-${index + 1}`);
     if (next instanceof HTMLInputElement) {
       next.focus();
@@ -76,6 +79,32 @@
       fallback.focus();
       fallback.select();
     }
+  }
+
+  /** The value of a typed formula with the thousands comma — `49*1000` → `49,000`. */
+  function settledText(raw: string): string | null {
+    const next = settleExpression(raw);
+    if (next === null) return null;
+    return groupTyped(next, next.length)?.text ?? next;
+  }
+
+  /**
+   * Rewrites `49.5*2` as `99` once the cell is confirmed or left, so the cell
+   * shows the number the totals were worked out from.
+   */
+  function settleCount(column: "bundles" | "packs" | "notes", index: number) {
+    const list = column === "bundles" ? bundleCounts : column === "packs" ? packCounts : noteCounts;
+    const next = settledText(list[index] ?? "");
+    if (next === null) return;
+    if (column === "bundles") bundleCounts[index] = next;
+    else if (column === "packs") packCounts[index] = next;
+    else noteCounts[index] = next;
+  }
+
+  /** The same for the two amount fields. */
+  function settleAmount(raw: string, set: (next: string) => void) {
+    const next = settledText(raw);
+    if (next !== null) set(next);
   }
 
   /** Moves the counted total into the breakdown field. */
@@ -104,7 +133,8 @@
     <h3>عدّ الملاحظات</h3>
     <p class="faint">
       اكتب عدد الروابط والباكوهات والأوراق لكل فئة — 1 رابطة = 5 باكوهات = 500 ورقة، و1 باكو = 100 ورقة.
-      اضغط Enter في أي مربع عشان تنزل للمربع اللي تحته.
+      في أي مربع تكتب رقم أو معادلة زي <bdi dir="ltr">49.5*2</bdi> وهي بتتحسب على طول. اضغط Enter عشان تنزل
+      للمربع اللي تحته.
     </p>
     <table class="money-table">
       <thead>
@@ -132,6 +162,7 @@
                 dir="ltr"
                 aria-label="عدد الروابط فئة {row.value}"
                 bind:value={bundleCounts[index]}
+                on:blur={() => settleCount("bundles", index)}
                 on:keydown={(event) => onEnter(event, "bundles", index)}
               />
             </td>
@@ -145,6 +176,7 @@
                 dir="ltr"
                 aria-label="عدد الباكوهات فئة {row.value}"
                 bind:value={packCounts[index]}
+                on:blur={() => settleCount("packs", index)}
                 on:keydown={(event) => onEnter(event, "packs", index)}
               />
             </td>
@@ -158,6 +190,7 @@
                 dir="ltr"
                 aria-label="عدد الأوراق فئة {row.value}"
                 bind:value={noteCounts[index]}
+                on:blur={() => settleCount("notes", index)}
                 on:keydown={(event) => onEnter(event, "notes", index)}
               />
             </td>
@@ -179,6 +212,8 @@
               aria-label="مبلغ الفكة"
               title="اكتب مبلغ الفكة مباشرة — بيتجمع على الإجمالي زي ما هو"
               bind:value={change}
+              use:thousands
+              on:blur={() => settleAmount(change, (next) => (change = next))}
               on:keydown={(event) => {
                 if (event.key !== "Enter") return;
                 event.preventDefault();
@@ -221,6 +256,8 @@
         dir="ltr"
         aria-label="المبلغ المراد فكه"
         bind:value={amount}
+        use:thousands
+        on:blur={() => settleAmount(amount, (next) => (amount = next))}
       />
       <button class="btn" on:click={useCountedTotal} disabled={countedTotal <= 0}>
         استخدم الإجمالي
@@ -352,11 +389,11 @@
   }
 
   .num {
-    width: 72px;
+    width: 62px;
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    padding: 6px 8px;
+    padding: 5px 6px;
     font-size: 0.88em;
     text-align: right;
   }
@@ -378,18 +415,23 @@
     font-size: 0.85em;
   }
 
+  /* The counter keeps its content width, so the columns stay close together. */
+  section > .money-table {
+    width: auto;
+  }
+
   .money-table th {
     text-align: right;
     font-weight: 600;
     color: var(--text-muted);
     font-size: 0.9em;
-    padding: 4px 6px;
+    padding: 3px 4px;
     border-bottom: 1px solid var(--border);
     white-space: nowrap;
   }
 
   .money-table td {
-    padding: 3px 6px;
+    padding: 2px 4px;
     border-bottom: 1px solid var(--border);
   }
 
