@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onMount } from "svelte";
   import { api } from "../lib/api";
   import * as store from "../lib/store";
   import {
@@ -85,41 +85,91 @@
 
   onMount(() => void load());
 
-  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  /** A month of a local database answers in milliseconds; six seconds is a fault. */
+  const READ_TIMEOUT_MS = 6_000;
+
+  type Read<T> = { ok: true; value: T } | { ok: false; error: string };
+
+  /** Rejects when `promise` has not settled within `ms`. */
+  function timeBoxed<T>(promise: Promise<T>, ms: number): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error("لم يصل رد التطبيق على طلب الشهر. جرّب «إعادة المحاولة».")),
+        ms,
+      );
+      promise.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  /** One backend read: a failure or a timeout becomes a message, never a freeze. */
+  async function read<T>(call: Promise<T>): Promise<Read<T>> {
+    try {
+      return { ok: true, value: await timeBoxed(call, READ_TIMEOUT_MS) };
+    } catch (err) {
+      return { ok: false, error: store.errorMessage(err) };
+    }
+  }
 
   /**
    * Reads the month, its transactions and the categories. Every transaction of
    * the month is fetched, so the list can never drift from the totals because
    * of a filter — the «دخل / مصروف» select narrows the rows here, in the view.
+   *
+   * The three calls are independent: one lost answer used to leave the whole
+   * page on «جارٍ التحميل…», so each one now reports its own failure and the
+   * totals still draw when only the list or the categories fail.
    */
-  async function load() {
+  let loadToken = 0;
+  let loadedOnce = false;
+
+  async function load(): Promise<void> {
+    const token = ++loadToken;
     loading = true;
     loadError = "";
-    clearTimeout(watchdog);
-    // If the backend never answers, say so instead of spinning forever.
-    watchdog = setTimeout(() => {
-      if (!loading) return;
-      loading = false;
-      loadError = "تأخر تحميل الشهر. جرّب «إعادة المحاولة».";
-    }, 10_000);
-    try {
+    const fetchMonth = () => {
       const from = new Date(year, month - 1, 1).getTime();
       const to = new Date(year, month, 1).getTime();
-      [summary, transactions, categories] = await Promise.all([
-        api.monthlySummary(year, month),
-        api.listTransactions(from, to),
-        api.listCategories(),
+      return Promise.all([
+        read(api.monthlySummary(year, month)),
+        read(api.listTransactions(from, to)),
+        read(api.listCategories()),
       ]);
-    } catch (err) {
-      loadError = store.errorMessage(err);
-      store.toast(loadError, "error");
-    } finally {
-      clearTimeout(watchdog);
-      loading = false;
-    }
-  }
+    };
 
-  onDestroy(() => clearTimeout(watchdog));
+    let [summaryRead, transactionsRead, categoriesRead] = await fetchMonth();
+    // The first read of a session can lose its answer while the window is still
+    // starting up; one quiet retry beats showing an error right away.
+    if (!loadedOnce && !summaryRead.ok) {
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      if (token !== loadToken) return;
+      [summaryRead, transactionsRead, categoriesRead] = await fetchMonth();
+    }
+    if (token !== loadToken) return;
+
+    if (summaryRead.ok) {
+      summary = summaryRead.value;
+      loadedOnce = true;
+    } else {
+      summary = null;
+      loadError = summaryRead.error;
+    }
+    transactions = transactionsRead.ok ? transactionsRead.value : [];
+    categories = categoriesRead.ok ? categoriesRead.value : [];
+    if (!loadError) {
+      loadError = transactionsRead.ok ? "" : transactionsRead.error;
+      if (!loadError && !categoriesRead.ok) loadError = categoriesRead.error;
+    }
+    loading = false;
+  }
 
   function shiftMonth(delta: number) {
     const date = new Date(year, month - 1 + delta, 1);
@@ -254,6 +304,13 @@
           </span>
         </div>
       </div>
+
+      {#if loadError}
+        <p class="error banner">
+          {loadError}
+          <button class="link" on:click={() => void load()}>إعادة المحاولة</button>
+        </p>
+      {/if}
 
       <div class="grid">
         <div class="card">
@@ -790,5 +847,16 @@
     margin: 8px 0 0;
     color: var(--danger);
     font-size: 0.8em;
+  }
+
+  .error.banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 12px;
+  }
+
+  .error.banner .link {
+    margin: 0;
   }
 </style>
