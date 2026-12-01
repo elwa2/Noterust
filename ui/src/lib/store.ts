@@ -366,6 +366,25 @@ export async function removeNoteFromUi(id: number) {
   await refreshAll();
 }
 
+/** Drops several notes at once: their tabs close together, then one refresh. */
+export async function removeNotesFromUi(ids: number[]) {
+  if (ids.length === 0) return;
+  const gone = new Set(ids);
+  const remaining = get(tabs).filter((note) => !gone.has(note.id));
+  tabs.set(remaining);
+  const current = get(activeTab);
+  if (current !== null && gone.has(current)) {
+    const next = remaining[remaining.length - 1] ?? null;
+    activeTab.set(next ? next.id : null);
+    updateWindowTitle(next);
+  }
+  saveSession();
+  for (const id of gone) {
+    void api.stopWatching(id).catch(() => undefined);
+  }
+  await refreshAll();
+}
+
 export async function loadSettings() {
   try {
     settings.set(await api.getSettings());

@@ -113,6 +113,31 @@
     }
   }
 
+  let deletingAll = false;
+
+  /** Moves every note shown in the list to the trash in one go. */
+  async function deleteAll() {
+    const ids = $notes.map((note) => note.id);
+    if (ids.length === 0 || deletingAll) return;
+    const where = $activeFolder !== null && !isSearching ? ` من «${currentFolder?.name ?? "المجلد"}»` : "";
+    if (!confirm(`ينقل ${plural(ids.length, NOUNS.note)}${where} إلى المحذوفة؟`)) return;
+    deletingAll = true;
+    try {
+      // Small batches keep a long list from flooding the backend at once.
+      for (let index = 0; index < ids.length; index += 20) {
+        const batch = ids.slice(index, index + 20);
+        await Promise.all(batch.map((id) => api.deleteNote(id)));
+      }
+      await store.removeNotesFromUi(ids);
+      store.toast(`حُذفت ${plural(ids.length, NOUNS.note)}`);
+    } catch (error) {
+      store.toast(store.errorMessage(error), "error");
+      await store.refreshAll();
+    } finally {
+      deletingAll = false;
+    }
+  }
+
   async function emptyTrash() {
     if ($notes.length === 0) return;
     try {
@@ -155,15 +180,28 @@
     {#if $notes.length > 0}
       <!-- The newest notes, one small line right under the heading. -->
       <div class="recent-line" aria-label="آخر الملاحظات">
-        {#each $notes.slice(0, 3) as latest (latest.id)}
+        <div class="recent-chips">
+          {#each $notes.slice(0, 3) as latest (latest.id)}
+            <button
+              class="recent-chip"
+              title={latest.title || "بدون عنوان"}
+              on:click={() => void store.openNote(latest.id)}
+            >
+              {latest.title || "بدون عنوان"}
+            </button>
+          {/each}
+        </div>
+        {#if $view !== "trash"}
           <button
-            class="recent-chip"
-            title={latest.title || "بدون عنوان"}
-            on:click={() => void store.openNote(latest.id)}
+            class="delete-all"
+            title="حذف الكل — نقل كل الملاحظات إلى المحذوفة"
+            aria-label="حذف كل الملاحظات"
+            disabled={deletingAll}
+            on:click={() => void deleteAll()}
           >
-            {latest.title || "بدون عنوان"}
+            <Icon name="trash" size={13} />
           </button>
-        {/each}
+        {/if}
       </div>
     {/if}
   </header>
@@ -336,8 +374,42 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    overflow: hidden;
+    min-width: 0;
     white-space: nowrap;
+  }
+
+  .recent-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  /* Deletes every note in the list at once, next to the newest-note chips. */
+  .delete-all {
+    flex: 0 0 auto;
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .delete-all:hover:not(:disabled) {
+    color: var(--danger);
+    border-color: var(--danger);
+  }
+
+  .delete-all:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 
   .recent-chip {
