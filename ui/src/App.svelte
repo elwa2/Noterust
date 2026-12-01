@@ -276,11 +276,18 @@
     let dropUnlisten: (() => void) | null = null;
     getCurrentWebview()
       .onDragDropEvent((event) => {
-        if (event.payload.type === "drop" && event.payload.paths.length > 0) {
-          // The window may sit behind others while a file is dragged over it.
-          void appWindow.unminimize().catch(() => undefined);
-          void appWindow.setFocus().catch(() => undefined);
-          void handleDroppedFiles(event.payload.paths);
+        if (event.payload.type === "drop") {
+          // A drop ends the drag, whether or not it carried file paths: the
+          // HTML5 `drop` listener never runs for OS drops (the native handler
+          // owns them), so leaving the flag on hid the app behind the drop
+          // plate until a restart.
+          dragOver = false;
+          if (event.payload.paths.length > 0) {
+            // The window may sit behind others while a file is dragged over it.
+            void appWindow.unminimize().catch(() => undefined);
+            void appWindow.setFocus().catch(() => undefined);
+            void handleDroppedFiles(event.payload.paths);
+          }
         } else if (event.payload.type === "enter" || event.payload.type === "over") {
           dragOver = true;
         } else if (event.payload.type === "leave") {
