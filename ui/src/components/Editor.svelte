@@ -105,6 +105,9 @@
   /** True for the single paste that follows Ctrl+Shift+V: it keeps bare text. */
   let plainPaste = false;
   let plainPasteTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Where the caret last sat inside the preview, kept across redraws. */
+  let savedRange: Range | null = null;
   const loadingImages = new Set<string>();
   let readerEl: HTMLElement | null = null;
   /** Image the user picked in the preview; the Delete key removes it. */
@@ -1004,7 +1007,7 @@
    * marker pass is not an undo step of its own: Ctrl+Z must return to the text
    * as it was before the paste, never to the marker.
    */
-  function insertMarkdownInReader(markdown: string, href = "") {
+  function insertMarkdownInReader(markdown: string) {
     const marker = `NRMD${Date.now().toString(36).toUpperCase()}END`;
     const { before, placed } = insertReaderNodes([document.createTextNode(marker)]);
     if (placed && content.includes(marker)) {
@@ -1014,8 +1017,9 @@
       const base = content.replace(/\s+$/, "");
       content = `${base}${base ? "\n\n" : ""}${markdown}`;
     }
-    finishReaderInsert(before);
-    if (href) placeCaretAfterLink(href);
+    // The preview is redrawn for Markdown that only renders after a conversion
+    // (bold, headings, …).
+    finishReaderInsert(before, true);
   }
 
   /** The caret, when it sits inside the editable preview. */
@@ -1023,9 +1027,28 @@
     const root = readerEl;
     if (!root) return null;
     const selection = window.getSelection();
-    if (!selection || selection.rangeCount === 0) return null;
+    if (selection && selection.rangeCount > 0) {
+      const range = selection.getRangeAt(0);
+      if (root.contains(range.commonAncestorContainer)) return range;
+    }
+    // Redrawing the preview drops the selection; the last place the caret was
+    // seen inside the note is still where a paste belongs.
+    const saved = savedRange;
+    if (!saved) return null;
+    const node = saved.commonAncestorContainer;
+    if (!node.isConnected || !root.contains(node)) return null;
+    return saved;
+  }
+
+  /** Remembers the caret's place so a redraw cannot lose where a paste goes. */
+  function rememberReaderCaret() {
+    const root = readerEl;
+    if (!root) return;
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return;
     const range = selection.getRangeAt(0);
-    return root.contains(range.commonAncestorContainer) ? range : null;
+    if (!root.contains(range.commonAncestorContainer)) return;
+    savedRange = range.cloneRange();
   }
 
   /**
@@ -1046,10 +1069,11 @@
     range.insertNode(fragment);
     if (last) {
       const selection = window.getSelection();
+      const after = document.createRange();
+      after.setStartAfter(last);
+      after.collapse(true);
+      savedRange = after.cloneRange();
       if (selection) {
-        const after = document.createRange();
-        after.setStartAfter(last);
-        after.collapse(true);
         selection.removeAllRanges();
         selection.addRange(after);
       }
@@ -1059,11 +1083,16 @@
     return { before, placed: true };
   }
 
-  /** A single undo step and save for anything inserted into the preview. */
-  function finishReaderInsert(before: string) {
+  /**
+   * A single undo step and save for anything inserted into the preview.
+   * `render` redraws the preview from the Markdown; when the nodes are already
+   * in the preview (a pasted link or text) it is skipped, because redrawing
+   * would throw away the caret that was just placed after them.
+   */
+  function finishReaderInsert(before: string, render = false) {
     recordHistoryFrom(before);
     scheduleAutosave();
-    refreshPreview();
+    if (render) refreshPreview();
   }
 
   /** A pasted link becomes a real link at the caret, labelled with the site. */
@@ -1072,62 +1101,60 @@
     anchor.setAttribute("href", url);
     anchor.textContent = label || url;
     const { before, placed } = insertReaderNodes([anchor]);
-    if (!placed) {
-      const base = content.replace(/\s+$/, "");
-      content = `${base}${base ? "\n\n" : ""}${markdown}`;
+    if (placed) {
+      // The link is already in the preview and the caret is right after it, so
+      // a redraw would only undo that.
+      finishReaderInsert(before);
+      return;
     }
-    finishReaderInsert(before);
-    placeCaretAfterLink(url);
+    const base = content.replace(/\s+$/, "");
+    content = `${base}${base ? "\n\n" : ""}${markdown}`;
+    finishReaderInsert(before, true);
+    placeCaretAtEnd();
+  }
+
+  /** Pasted lines become text plus breaks, which is what the renderer draws. */
+  function textNodes(text: string): Node[] {
+    const nodes: Node[] = [];
+    text.split(/\r?\n/).forEach((line, index) => {
+      if (index > 0) nodes.push(document.createElement("br"));
+      if (line) nodes.push(document.createTextNode(line));
+    });
+    return nodes;
   }
 
   /** Pasted text stays text; a bare address is kept exactly as it was copied. */
   function pasteTextInReader(text: string, bareUrl = false) {
-    const { before, placed } = insertReaderNodes([document.createTextNode(text)]);
+    const { before, placed } = insertReaderNodes(textNodes(text));
     if (!placed) {
       const base = content.replace(/\s+$/, "");
       content = `${base}${base ? "\n\n" : ""}${text}`;
-    } else if (bareUrl) {
+      finishReaderInsert(before, true);
+      placeCaretAtEnd();
+      return;
+    }
+    if (bareUrl) {
       // The renderer escapes Markdown characters; a copied address must not be
       // saved with backslashes in it.
       content = content.replace(escapeText(text), text);
     }
     finishReaderInsert(before);
-    if (bareUrl) placeCaretAfterLink(text);
   }
 
-  /** The caret belongs after the link that was just pasted, not at the end. */
-  function placeCaretAfterLink(href: string) {
+  /** Text appended to the note ends the note, so the caret goes there too. */
+  function placeCaretAtEnd() {
     void tick().then(() => {
       const root = readerEl;
       if (!root) return;
-      const link = Array.from(root.querySelectorAll("a")).find(
-        (item) => item.getAttribute("href") === href,
-      );
-      // A plain paste keeps the bare address, which is text, not a link.
-      let text: Text | null = null;
-      if (!link) {
-        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-          if ((node.textContent ?? "").includes(href)) {
-            text = node as Text;
-            break;
-          }
-        }
-      }
       root.focus();
       const selection = window.getSelection();
       if (!selection) return;
       const range = document.createRange();
-      if (link) {
-        range.setStartAfter(link);
-      } else if (text) {
-        range.setStart(text, (text.textContent ?? "").indexOf(href) + href.length);
-      } else {
-        return;
-      }
-      range.collapse(true);
+      range.selectNodeContents(root);
+      range.collapse(false);
       selection.removeAllRanges();
       selection.addRange(range);
+      savedRange = range.cloneRange();
       readerEditing = true;
     });
   }
@@ -1165,10 +1192,12 @@
     window.addEventListener("noterust:attach-image", onAttachedImage);
     window.addEventListener("keydown", onPasteShortcut, true);
     window.addEventListener("keydown", onWindowHistoryKey);
+    document.addEventListener("selectionchange", rememberReaderCaret);
     return () => {
       window.removeEventListener("noterust:attach-image", onAttachedImage);
       window.removeEventListener("keydown", onPasteShortcut, true);
       window.removeEventListener("keydown", onWindowHistoryKey);
+      document.removeEventListener("selectionchange", rememberReaderCaret);
       clearTimeout(plainPasteTimer);
     };
   });
@@ -1220,8 +1249,10 @@
     if (!data) return;
     const text = data.getData("text/plain") ?? "";
     const html = data.getData("text/html");
-    event.preventDefault();
     const url = clipboardLink(text, html);
+    // No text and no single link: the webview's own rich paste does better.
+    if (!url && !text) return;
+    event.preventDefault();
     if (plain) {
       // Ctrl+Shift+V: the bare address, with no site name and no link around it.
       pasteTextInReader(url || text, !!url);
@@ -1312,9 +1343,32 @@
     readerEditing = true;
   }
 
+  /** A note link goes to the system browser with Ctrl (or ⌘) held. */
+  async function openLink(href: string) {
+    const url = href.trim();
+    if (!/^https?:\/\//i.test(url)) {
+      store.toast("رابط غير مدعوم", "error");
+      return;
+    }
+    try {
+      await api.openExternal(url);
+    } catch (error) {
+      store.toast(store.errorMessage(error), "error");
+    }
+  }
+
   /** Zoom/rotate buttons and the code-block copy button live in the preview. */
   function onReaderClick(event: MouseEvent) {
     const target = event.target as HTMLElement;
+    // The preview is editable, so a click on a link must never navigate the
+    // window itself: Ctrl (⌘) hands the address to the default browser, any
+    // other click only puts the caret in the text as usual.
+    const anchor = target.closest<HTMLAnchorElement>("a[href]");
+    if (anchor) {
+      event.preventDefault();
+      if (event.ctrlKey || event.metaKey) void openLink(anchor.getAttribute("href") ?? "");
+      return;
+    }
     const button = target.closest<HTMLElement>("button[data-act]");
     if (!button) {
       // A drag that selected text also ends with a click. That selection is

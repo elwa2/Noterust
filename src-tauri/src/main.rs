@@ -355,6 +355,7 @@ fn main() {
             commands::export_json,
             commands::export_zip,
             commands::import_json_file,
+            commands::open_external,
             commands::open_path,
             commands::open_file_dialog,
             commands::open_startup_files,

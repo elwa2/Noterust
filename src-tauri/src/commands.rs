@@ -784,6 +784,46 @@ pub async fn open_data_folder(state: State<'_, AppState>) -> Result<(), String> 
     blocking(move || open_in_explorer(&dir)).await
 }
 
+/// Opens a web address in the browser the system has for it; the note itself
+/// never navigates away from the app.
+#[tauri::command]
+pub async fn open_external(url: String) -> Result<(), String> {
+    let link = url.trim().to_string();
+    if !(link.starts_with("http://") || link.starts_with("https://")) {
+        return Err("الرابط غير مدعوم".to_string());
+    }
+    blocking(move || open_in_browser(&link)).await
+}
+
+fn open_in_browser(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // Not `cmd /C start`: a shell would read `&` in the address as a
+        // command separator. rundll32 hands the whole address to the shell.
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+}
+
 fn open_in_explorer(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
