@@ -13,6 +13,8 @@
 
   const dispatch = createEventDispatcher<{ close: void }>();
   const STORAGE_KEY = "noterust.calc.history";
+  /** Draft of the expression being typed, so closing the dialog never loses it. */
+  const DRAFT_KEY = "noterust.calc.draft";
 
   /** Which tool the dialog opens on. */
   export let initialTab: "calc" | "money" = "calc";
@@ -22,14 +24,37 @@
   let inputEl: HTMLInputElement | null = null;
   /** Which tool the dialog shows: the arithmetic calculator or the cash counter. */
   let tab: "calc" | "money" = initialTab;
+  /** Becomes true once the saved draft has been restored; until then nothing is written. */
+  let draftReady = false;
 
   $: result = evaluate(expression);
   $: valid = result !== null;
+  $: if (draftReady) persistDraft(expression);
 
   onMount(() => {
     loadHistory();
+    loadDraft();
+    draftReady = true;
     inputEl?.focus();
   });
+
+  function loadDraft() {
+    try {
+      const raw = localStorage.getItem(DRAFT_KEY);
+      if (raw) expression = raw;
+    } catch {
+      /* ignore unreadable storage */
+    }
+  }
+
+  function persistDraft(value: string) {
+    try {
+      if (value) localStorage.setItem(DRAFT_KEY, value);
+      else localStorage.removeItem(DRAFT_KEY);
+    } catch {
+      /* ignore full or blocked storage */
+    }
+  }
 
   function loadHistory() {
     try {
