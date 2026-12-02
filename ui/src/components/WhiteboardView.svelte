@@ -3,6 +3,7 @@
   import { get } from "svelte/store";
   import * as store from "../lib/store";
   import { api } from "../lib/api";
+  import { shortcutKey } from "../lib/keys";
   import { displayDigits, NOUNS, plural } from "../lib/format";
   import BackButton from "./BackButton.svelte";
 
@@ -1231,7 +1232,7 @@
     if (get(store.view) !== "board") return;
     const target = event.target as HTMLElement | null;
     if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
-    const key = event.key.toLowerCase();
+    const key = shortcutKey(event);
     const ctrl = event.ctrlKey || event.metaKey;
 
     if (event.key === " ") {

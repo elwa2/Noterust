@@ -26,6 +26,7 @@
   import type { RemovedImage } from "../lib/markdown";
   import { escapeText, htmlToMarkdown } from "../lib/htmlToMarkdown";
   import { clipboardLink, markdownLink, siteName } from "../lib/links";
+  import { shortcutKey } from "../lib/keys";
   import { previewFrameUrl } from "../lib/preview";
   import { editorCommand } from "../lib/bus";
   import type { EditorCommand } from "../lib/bus";
@@ -400,7 +401,7 @@
   function handleHistoryKeys(event: KeyboardEvent): boolean {
     const ctrl = event.ctrlKey || event.metaKey;
     if (!ctrl || event.altKey) return false;
-    const key = event.key.toLowerCase();
+    const key = shortcutKey(event);
     if (key === "z") {
       event.preventDefault();
       if (event.shiftKey) redoEdit();
@@ -1162,7 +1163,7 @@
   /** Ctrl+Shift+V marks the paste that follows as plain, so it keeps the URL. */
   function onPasteShortcut(event: KeyboardEvent) {
     if (!(event.ctrlKey || event.metaKey) || !event.shiftKey) return;
-    if (event.key.toLowerCase() !== "v") return;
+    if (shortcutKey(event) !== "v") return;
     plainPaste = true;
     clearTimeout(plainPasteTimer);
     plainPasteTimer = setTimeout(() => (plainPaste = false), 500);

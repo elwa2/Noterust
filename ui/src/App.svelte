@@ -17,6 +17,7 @@
     listHidden,
   } from "./lib/store";
   import { sendEditorCommand } from "./lib/bus";
+  import { shortcutKey } from "./lib/keys";
   import { sidebarPrefs, setSidebarCollapsed } from "./lib/sidebarPrefs";
   import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -417,7 +418,7 @@
 
   function handleShortcut(event: KeyboardEvent) {
     const ctrl = event.ctrlKey || event.metaKey;
-    const key = event.key.toLowerCase();
+    const key = shortcutKey(event);
 
     if (event.key === "F1") {
       event.preventDefault();
@@ -444,11 +445,11 @@
       toggleSidebar();
       return;
     }
-    if (ctrl && ["1", "2", "3", "4", "5", "6", "7"].includes(event.key) && !event.shiftKey) {
+    if (ctrl && ["1", "2", "3", "4", "5", "6", "7"].includes(key) && !event.shiftKey) {
       event.preventDefault();
       void store.setView(
         (["notes", "tasks", "finance", "snippets", "board", "html", "code"] as const)[
-          Number(event.key) - 1
+          Number(key) - 1
         ],
       );
       return;
