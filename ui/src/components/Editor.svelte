@@ -24,8 +24,8 @@
     imageTransform,
   } from "../lib/markdown";
   import type { RemovedImage } from "../lib/markdown";
-  import { htmlToMarkdown } from "../lib/htmlToMarkdown";
-  import { clipboardLink, markdownLink } from "../lib/links";
+  import { escapeText, htmlToMarkdown } from "../lib/htmlToMarkdown";
+  import { clipboardLink, markdownLink, siteName } from "../lib/links";
   import { previewFrameUrl } from "../lib/preview";
   import { editorCommand } from "../lib/bus";
   import type { EditorCommand } from "../lib/bus";
@@ -104,8 +104,6 @@
   let titleInput: HTMLInputElement | null = null;
   /** True for the single paste that follows Ctrl+Shift+V: it keeps bare text. */
   let plainPaste = false;
-  /** True while a multi-pass edit runs, so only its final text is an undo step. */
-  let suppressHistory = false;
   let plainPasteTimer: ReturnType<typeof setTimeout> | undefined;
   const loadingImages = new Set<string>();
   let readerEl: HTMLElement | null = null;
@@ -951,7 +949,7 @@
     if (trashed || lockedView || !readerEl) return;
     readerEditing = true;
     content = htmlToMarkdown(readerEl);
-    if (!suppressHistory) markDirty(true);
+    markDirty(true);
   }
 
   /** Saves a clipboard image and links it in the note. */
@@ -1002,34 +1000,99 @@
   /**
    * Puts text at the caret of the editable preview. Typing Markdown in directly
    * would come back escaped (`\[`, `\]`), so a plain marker goes in first and
-   * is swapped for the real text once the preview wrote itself back. The marker
-   * pass is not an undo step of its own: Ctrl+Z must return to the text as it
-   * was before the paste, never to the marker.
+   * is swapped for the real Markdown before the preview is drawn again. The
+   * marker pass is not an undo step of its own: Ctrl+Z must return to the text
+   * as it was before the paste, never to the marker.
    */
   function insertMarkdownInReader(markdown: string, href = "") {
-    if (!readerEl) return;
-    const before = content;
     const marker = `NRMD${Date.now().toString(36).toUpperCase()}END`;
-    readerEl.focus();
-    suppressHistory = true;
-    try {
-      document.execCommand("insertText", false, marker);
-      content = htmlToMarkdown(readerEl);
-    } finally {
-      suppressHistory = false;
-    }
-    readerEditing = true;
-    if (content.includes(marker)) {
+    const { before, placed } = insertReaderNodes([document.createTextNode(marker)]);
+    if (placed && content.includes(marker)) {
       content = content.replace(marker, markdown);
     } else {
       // No caret inside the preview: the text goes after the last line.
       const base = content.replace(/\s+$/, "");
       content = `${base}${base ? "\n\n" : ""}${markdown}`;
     }
+    finishReaderInsert(before);
+    if (href) placeCaretAfterLink(href);
+  }
+
+  /** The caret, when it sits inside the editable preview. */
+  function readerCaret(): Range | null {
+    const root = readerEl;
+    if (!root) return null;
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return null;
+    const range = selection.getRangeAt(0);
+    return root.contains(range.commonAncestorContainer) ? range : null;
+  }
+
+  /**
+   * Places nodes at the caret of the editable preview and writes the result
+   * back into the note. The browser's own command-based insertion dropped the
+   * caret now and then (the paste then landed at the end of the note), so the
+   * selection range is used directly. `placed` is false when the preview does
+   * not hold the caret; the caller then appends its text instead.
+   */
+  function insertReaderNodes(nodes: Node[]): { before: string; placed: boolean } {
+    const before = content;
+    const range = readerCaret();
+    if (!readerEl || !range) return { before, placed: false };
+    range.deleteContents();
+    const fragment = document.createDocumentFragment();
+    for (const node of nodes) fragment.appendChild(node);
+    const last = fragment.lastChild;
+    range.insertNode(fragment);
+    if (last) {
+      const selection = window.getSelection();
+      if (selection) {
+        const after = document.createRange();
+        after.setStartAfter(last);
+        after.collapse(true);
+        selection.removeAllRanges();
+        selection.addRange(after);
+      }
+    }
+    readerEditing = true;
+    content = htmlToMarkdown(readerEl);
+    return { before, placed: true };
+  }
+
+  /** A single undo step and save for anything inserted into the preview. */
+  function finishReaderInsert(before: string) {
     recordHistoryFrom(before);
     scheduleAutosave();
     refreshPreview();
-    if (href) placeCaretAfterLink(href);
+  }
+
+  /** A pasted link becomes a real link at the caret, labelled with the site. */
+  function pasteLinkInReader(url: string, label: string, markdown: string) {
+    const anchor = document.createElement("a");
+    anchor.setAttribute("href", url);
+    anchor.textContent = label || url;
+    const { before, placed } = insertReaderNodes([anchor]);
+    if (!placed) {
+      const base = content.replace(/\s+$/, "");
+      content = `${base}${base ? "\n\n" : ""}${markdown}`;
+    }
+    finishReaderInsert(before);
+    placeCaretAfterLink(url);
+  }
+
+  /** Pasted text stays text; a bare address is kept exactly as it was copied. */
+  function pasteTextInReader(text: string, bareUrl = false) {
+    const { before, placed } = insertReaderNodes([document.createTextNode(text)]);
+    if (!placed) {
+      const base = content.replace(/\s+$/, "");
+      content = `${base}${base ? "\n\n" : ""}${text}`;
+    } else if (bareUrl) {
+      // The renderer escapes Markdown characters; a copied address must not be
+      // saved with backslashes in it.
+      content = content.replace(escapeText(text), text);
+    }
+    finishReaderInsert(before);
+    if (bareUrl) placeCaretAfterLink(text);
   }
 
   /** The caret belongs after the link that was just pasted, not at the end. */
@@ -1161,15 +1224,14 @@
     const url = clipboardLink(text, html);
     if (plain) {
       // Ctrl+Shift+V: the bare address, with no site name and no link around it.
-      if (url) insertMarkdownInReader(url, url);
-      else document.execCommand("insertText", false, text);
+      pasteTextInReader(url || text, !!url);
       return;
     }
     if (url) {
-      insertMarkdownInReader(markdownLink(url, html), url);
+      pasteLinkInReader(url, siteName(url, html), markdownLink(url, html));
       return;
     }
-    document.execCommand("insertText", false, text);
+    pasteTextInReader(text);
   }
 
   function readFileAsBase64(file: File): Promise<string> {

@@ -136,12 +136,32 @@ listHidden.subscribe((hidden) => {
   }
 });
 
+/** Hiding the list leaves only the note in front, so the row of tabs does not
+    outlive the panel that was used to pick those notes. */
 export function setListHidden(hidden: boolean) {
   listHidden.set(hidden);
 }
 
 export function toggleListHidden() {
-  listHidden.update((hidden) => !hidden);
+  const hidden = !get(listHidden);
+  listHidden.set(hidden);
+  if (hidden) keepActiveTabOnly();
+}
+
+/** Closes every tab but the one being read. */
+function keepActiveTabOnly() {
+  const open = get(tabs);
+  if (open.length <= 1) return;
+  const current = get(activeTab);
+  const keep = open.find((note) => note.id === current) ?? open[open.length - 1];
+  const dropped = open.filter((note) => note.id !== keep.id);
+  tabs.set([keep]);
+  activeTab.set(keep.id);
+  updateWindowTitle(keep);
+  saveSession();
+  for (const note of dropped) {
+    void api.stopWatching(note.id).catch(() => undefined);
+  }
 }
 
 interface Session {
@@ -335,7 +355,8 @@ export async function closeTab(id: number) {
   void api.stopWatching(id).catch(() => undefined);
 }
 
-/** Closes every open tab at once. */
+/** Closes every open tab at once, and the list with them: with nothing open
+    there is nothing to pick from the side. */
 export async function closeAllTabs() {
   const open = get(tabs);
   if (open.length === 0) return;
@@ -343,6 +364,7 @@ export async function closeAllTabs() {
   activeTab.set(null);
   updateWindowTitle(null);
   saveSession();
+  setListHidden(true);
   for (const note of open) {
     void api.stopWatching(note.id).catch(() => undefined);
   }

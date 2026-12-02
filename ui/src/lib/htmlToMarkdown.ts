@@ -2,7 +2,8 @@
    Only the elements produced by `renderMarkdown` are understood; anything
    else falls back to its text content so no note can be corrupted. */
 
-function escapeText(text: string): string {
+/** Escapes the characters Markdown would otherwise read as formatting. */
+export function escapeText(text: string): string {
   return text.replace(/([\\`*_[\]])/g, "\\$1");
 }
 
