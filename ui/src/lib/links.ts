@@ -70,6 +70,30 @@ export function siteName(url: string, html = ""): string {
   }
 }
 
+/** The address a clipboard holds: its plain text when that is one link, else
+    the href of the single link copied as rich text. Copying a hyperlink puts
+    its label in the plain text, which is why a plain paste used to insert the
+    label instead of the address. */
+export function clipboardLink(text: string, html = ""): string {
+  const direct = loneUrl(text);
+  if (direct) return direct;
+  if (!html) return "";
+  try {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const anchors = Array.from(doc.querySelectorAll("a[href]")).filter((anchor) =>
+      /^https?:\/\//i.test(anchor.getAttribute("href") ?? ""),
+    );
+    if (anchors.length !== 1) return "";
+    const plain = text.replace(/\s+/g, " ").trim();
+    const label = (anchors[0].textContent ?? "").replace(/\s+/g, " ").trim();
+    // The plain text has to be that link's own label, not a paragraph around it.
+    if (plain && plain !== label) return "";
+    return anchors[0].getAttribute("href") ?? "";
+  } catch {
+    return "";
+  }
+}
+
 /** A pasted line that is nothing but one http(s) link. */
 export function loneUrl(text: string): string {
   const trimmed = text.trim();
