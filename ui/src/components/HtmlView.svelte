@@ -138,6 +138,46 @@
     }, 500);
   }
 
+  /**
+   * Keeps only the document itself: drops stray text before the doctype and
+   * after the closing `</html>`, and makes sure both ends are present.
+   * Returns null when the text holds no document at all.
+   */
+  function cleanDocument(source: string): string | null {
+    const text = source.replace(/\r\n?/g, "\n");
+    const doctype = /<!doctype\s+html[^>]*>/i.exec(text);
+    const htmlOpen = /<html\b/i.exec(text);
+    let offset = -1;
+    if (doctype) offset = doctype.index;
+    if (htmlOpen && (offset < 0 || htmlOpen.index < offset)) offset = htmlOpen.index;
+    if (offset < 0) return null;
+
+    let body = text.slice(offset).replace(/^<!doctype\s+html[^>]*>/i, "");
+    const close = body.toLowerCase().lastIndexOf("</html>");
+    if (close >= 0) {
+      body = body.slice(0, close + "</html>".length);
+    } else {
+      body = `${body.replace(/\s+$/, "")}\n</html>`;
+    }
+    return `<!DOCTYPE html>\n${body.replace(/^\n+/, "")}`;
+  }
+
+  function cleanNow() {
+    const cleaned = cleanDocument(code);
+    if (cleaned === null) {
+      toast("لا يوجد <html> في الكود لتنظيفه", "error");
+      return;
+    }
+    if (cleaned === code) {
+      toast("الملف منظم بالفعل");
+      return;
+    }
+    code = cleaned;
+    persistCode(code);
+    void refreshPreview();
+    toast("تم تنظيف الملف: يبدأ بـ <!DOCTYPE html> وينتهي بـ </html>");
+  }
+
   /** Saves the whole document straight into the desktop folder (desktop app). */
   async function saveToDesktop() {
     persistCode(code);
@@ -216,6 +256,9 @@
     <span class="spacer"></span>
     <button class="btn small primary" on:click={saveToDesktop}>
       <Icon name="exportIcon" size={13} /> حفظ على سطح المكتب
+    </button>
+    <button class="btn small" on:click={cleanNow}>
+      <Icon name="check" size={13} /> تنظيف الملف
     </button>
     <button class="btn small" on:click={download}>تنزيل .html</button>
     <button class="btn small" on:click={() => fileInput?.click()}>فتح ملف</button>
