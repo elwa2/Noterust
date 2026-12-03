@@ -735,22 +735,154 @@
     });
   }
 
+  /** Adds a Markdown line marker to every selected line, so selecting several
+      lines turns all of them into list items at once. */
   function insertLinePrefix(prefix: string) {
     const element = textarea;
     if (!element) {
-      // In the rendered preview the marker is typed at the caret instead.
+      // An HTML note shows its own page, which has no Markdown text to edit.
+      if (!preview) return;
+      // The rendered preview keeps the note in blocks of its own: the selected
+      // lines become checklist items, and a bare caret only gets the marker
+      // typed where the caret is.
+      if (prefix === "- [ ] " && checklistSelection()) return;
+      if (prefix === "- [ ] ") {
+        insertMarkdownInReader(prefix);
+        return;
+      }
       typeIntoReader(prefix);
       return;
     }
-    const start = element.selectionStart ?? 0;
+    const start = element.selectionStart ?? content.length;
+    const end = Math.max(element.selectionEnd ?? start, start);
     const lineStart = content.lastIndexOf("\n", start - 1) + 1;
-    content = content.slice(0, lineStart) + prefix + content.slice(lineStart);
+    // The start of every line the selection touches; the caret's line when it
+    // is collapsed.
+    const lineStarts = [lineStart];
+    for (let index = lineStart; index < end; index += 1) {
+      if (content[index] === "\n" && index + 1 < end) lineStarts.push(index + 1);
+    }
+    const block = content.slice(lineStart, end);
+    let updated = "";
+    let last = 0;
+    for (const offset of lineStarts) {
+      const local = offset - lineStart;
+      updated += block.slice(last, local) + prefix;
+      last = local;
+    }
+    updated += block.slice(last);
+    content = content.slice(0, lineStart) + updated + content.slice(end);
     markDirty();
+    const caretStart = start + prefix.length;
+    const caretEnd = end + prefix.length * lineStarts.length;
     void tick().then(() => {
       element.focus();
-      const caret = start + prefix.length;
-      element.setSelectionRange(caret, caret);
+      element.setSelectionRange(caretStart, caretEnd);
     });
+  }
+
+  /** A checklist item that shows `nodes` as its text. */
+  function taskItem(nodes: Node[]): HTMLLIElement {
+    const item = document.createElement("li");
+    item.className = "md-task";
+    const check = document.createElement("span");
+    check.className = "md-check";
+    const text = document.createElement("span");
+    text.className = "md-task-text";
+    for (const node of nodes) text.appendChild(node);
+    item.append(check, text);
+    return item;
+  }
+
+  /** Copies the child nodes of an element, so they can move to a new one. */
+  function clonedChildren(element: Element): Node[] {
+    return Array.from(element.childNodes).map((node) => node.cloneNode(true));
+  }
+
+  /** The checklist nodes the selected lines of one preview block become. */
+  function tasksForBlock(block: HTMLElement, range: Range): Node[] {
+    const tag = block.tagName.toLowerCase();
+    if (tag === "ul" || tag === "ol") {
+      const list = document.createElement("ul");
+      for (const child of Array.from(block.children)) {
+        if (child.tagName.toLowerCase() !== "li") continue;
+        const item = child as HTMLLIElement;
+        list.appendChild(
+          item.classList.contains("md-task") ? item.cloneNode(true) : taskItem(clonedChildren(item)),
+        );
+      }
+      return list.children.length > 0 ? [list] : [];
+    }
+    // A paragraph's lines are separated by `<br>`; only the selected lines
+    // become checklist items, the lines around them stay as they were.
+    const groups: Node[][] = [];
+    let group: Node[] = [];
+    for (const node of Array.from(block.childNodes)) {
+      if (node.nodeType === Node.ELEMENT_NODE && (node as HTMLElement).tagName.toLowerCase() === "br") {
+        groups.push(group);
+        group = [];
+        continue;
+      }
+      group.push(node);
+    }
+    groups.push(group);
+    const chosen = groups.map((nodes) => nodes.some((node) => range.intersectsNode(node)));
+    const first = chosen.indexOf(true);
+    if (first === -1) return [];
+    const last = chosen.lastIndexOf(true);
+    const filled = (nodes: Node[]): boolean =>
+      nodes.some((node) => node.nodeType !== Node.TEXT_NODE || (node.textContent ?? "").trim() !== "");
+    const paragraphFor = (lines: Node[][]): HTMLElement => {
+      const paragraph = document.createElement("p");
+      lines.forEach((nodes, index) => {
+        if (index > 0) paragraph.appendChild(document.createElement("br"));
+        for (const node of nodes) paragraph.appendChild(node.cloneNode(true));
+      });
+      return paragraph;
+    };
+    const parts: Node[] = [];
+    const before = groups.slice(0, first).filter(filled);
+    const after = groups.slice(last + 1).filter(filled);
+    if (before.length > 0) parts.push(paragraphFor(before));
+    const list = document.createElement("ul");
+    for (let index = first; index <= last; index += 1) {
+      if (!filled(groups[index])) continue;
+      list.appendChild(taskItem(groups[index].map((node) => node.cloneNode(true))));
+    }
+    if (list.children.length > 0) parts.push(list);
+    if (after.length > 0) parts.push(paragraphFor(after));
+    return parts;
+  }
+
+  /** Turns the selected lines of the preview into checklist items. */
+  function checklistSelection(): boolean {
+    const root = readerEl;
+    if (!root || trashed || lockedView) return false;
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return false;
+    const range = selection.getRangeAt(0);
+    if (!root.contains(range.commonAncestorContainer)) return false;
+    // The browser's own insertion put the marker at the end of the note when the
+    // toolbar took the focus, so the selected blocks are converted here.
+    const replacements: { block: HTMLElement; nodes: Node[] }[] = [];
+    for (const child of Array.from(root.children) as HTMLElement[]) {
+      if (!range.intersectsNode(child)) continue;
+      const nodes = tasksForBlock(child, range);
+      if (nodes.length > 0) replacements.push({ block: child, nodes });
+    }
+    if (replacements.length === 0) return false;
+    const before = content;
+    for (const { block, nodes } of replacements) {
+      for (const node of nodes) root.insertBefore(node, block);
+      block.remove();
+    }
+    content = htmlToMarkdown(root);
+    recordHistoryFrom(before);
+    // Saving now means the task page already lists the new items.
+    void saveNow();
+    refreshPreview();
+    store.toast("تحوّلت السطور المحددة إلى قائمة تحقق");
+    return true;
   }
 
   function duplicateLine() {
@@ -1368,6 +1500,27 @@
     if (anchor) {
       event.preventDefault();
       if (event.ctrlKey || event.metaKey) void openLink(anchor.getAttribute("href") ?? "");
+      return;
+    }
+    // Clicking a checklist box ticks the task off: the note text follows, so
+    // the task page and the next redraw show the same state.
+    const check = target.closest<HTMLElement>(".md-check");
+    if (check) {
+      event.preventDefault();
+      if (trashed || lockedView) return;
+      const root = readerEl;
+      const task = check.closest<HTMLElement>(".md-task");
+      if (!root || !task) return;
+      const done = !check.classList.contains("on");
+      check.classList.toggle("on", done);
+      check.textContent = done ? "✓" : "";
+      check.setAttribute("aria-checked", done ? "true" : "false");
+      task.querySelector<HTMLElement>(".md-task-text")?.classList.toggle("done", done);
+      const before = content;
+      content = htmlToMarkdown(root);
+      recordHistoryFrom(before);
+      // Saving now means the task page shows the tick straight away.
+      void saveNow();
       return;
     }
     const button = target.closest<HTMLElement>("button[data-act]");
@@ -2088,6 +2241,7 @@
       <button
         class="icon-btn"
         title="قائمة تحقق"
+        on:mousedown|preventDefault
         on:click={() => insertLinePrefix("- [ ] ")}><Icon name="checklist" /></button
       >
       <button
@@ -3272,6 +3426,11 @@
     font-size: 0.7em;
     margin-top: 4px;
     flex: 0 0 auto;
+    cursor: pointer;
+  }
+
+  .reader :global(.md-check:not(.on):hover) {
+    border-color: var(--accent);
   }
 
   .reader :global(.md-check.on) {

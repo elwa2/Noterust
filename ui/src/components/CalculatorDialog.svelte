@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { createEventDispatcher, onMount } from "svelte";
+  import { createEventDispatcher, onMount, tick } from "svelte";
   import Modal from "./Modal.svelte";
   import Icon from "./Icon.svelte";
   import CashCounter from "./CashCounter.svelte";
@@ -26,6 +26,8 @@
   let tab: "calc" | "money" = initialTab;
   /** Becomes true once the saved draft has been restored; until then nothing is written. */
   let draftReady = false;
+  /** True while the field shows the result of the last commit, untouched. */
+  let resultShown = false;
 
   $: result = evaluate(expression);
   $: valid = result !== null;
@@ -74,22 +76,65 @@
 
   function commit() {
     if (result === null) return;
+    // Enter on the result that was just computed must not commit it again:
+    // that only filled the history with copies of the same number.
+    if (resultShown) return;
     history = [{ expr: expression.trim(), value: result }, ...history].slice(0, 40);
     persist();
     expression = formatResult(result);
-    inputEl?.focus();
-    inputEl?.select();
+    resultShown = true;
+    // The bound value reaches the field after this turn of the event loop, so
+    // the result is selected then and the next digits replace it.
+    void tick().then(() => {
+      inputEl?.focus();
+      inputEl?.select();
+    });
+  }
+
+  /** Puts the caret after the expression once the bound value has landed. */
+  function placeCaretAtEnd() {
+    void tick().then(() => {
+      const end = expression.length;
+      inputEl?.focus();
+      inputEl?.setSelectionRange(end, end);
+    });
   }
 
   function onKeydown(event: KeyboardEvent) {
     if (event.key === "Enter") {
       event.preventDefault();
       commit();
+      return;
     }
+    // The committed result is shown untouched. A digit starts a new calculation
+    // with that digit, an operator keeps working from the result, and every
+    // other key edits the result as usual.
+    if (!resultShown) return;
+    if (/^[0-9٠-٩۰-۹]$/.test(event.key)) {
+      event.preventDefault();
+      resultShown = false;
+      expression = event.key;
+      placeCaretAtEnd();
+      return;
+    }
+    if (["+", "-", "*", "×", "/", "÷", ".", "٫"].includes(event.key)) {
+      event.preventDefault();
+      resultShown = false;
+      expression += event.key;
+      placeCaretAtEnd();
+    }
+  }
+
+  /** Empties the field so the next expression starts from scratch. */
+  function clearExpression() {
+    expression = "";
+    resultShown = false;
+    inputEl?.focus();
   }
 
   function reuse(entry: HistoryEntry) {
     expression = entry.expr;
+    resultShown = false;
     inputEl?.focus();
   }
 
@@ -129,6 +174,7 @@
       class="expr"
       bind:this={inputEl}
       bind:value={expression}
+      on:input={() => (resultShown = false)}
       on:keydown={onKeydown}
       placeholder="15+15+15+15+30"
       dir="ltr"
@@ -158,7 +204,7 @@
         <Icon name="copy" size={14} /> نسخ
       </button>
       <span class="spacer"></span>
-      <button class="btn ghost" on:click={() => (expression = "")} disabled={!expression}>
+      <button class="btn ghost" on:click={clearExpression} disabled={!expression}>
         مسح
       </button>
     </div>

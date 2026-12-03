@@ -441,7 +441,7 @@ export function renderMarkdown(
         if (task) {
           const checked = task[1].toLowerCase() === "x";
           items.push(
-            `<li class="md-task${nested ? " md-nested" : ""}"><span class="md-check${checked ? " on" : ""}">${checked ? "✓" : ""}</span><span class="md-task-text${checked ? " done" : ""}">${inline(task[2])}</span></li>`,
+            `<li class="md-task${nested ? " md-nested" : ""}"><span class="md-check${checked ? " on" : ""}" role="checkbox" aria-checked="${checked ? "true" : "false"}" title="${checked ? "تحديد كغير مكتمل" : "تحديد كمكتمل"}">${checked ? "✓" : ""}</span><span class="md-task-text${checked ? " done" : ""}">${inline(task[2])}</span></li>`,
           );
         } else {
           items.push(`<li${nested ? ' class="md-nested"' : ""}>${inline(item[3])}</li>`);
