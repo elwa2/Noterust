@@ -375,6 +375,7 @@ fn main() {
             commands::save_html_lab,
             commands::load_html_lab,
             commands::set_html_preview,
+            commands::save_html_to_desktop,
             commands::save_attachment,
             commands::import_attachment,
             commands::read_attachment,

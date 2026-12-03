@@ -1697,6 +1697,32 @@ pub fn set_html_preview(state: State<'_, AppState>, html: String) -> Result<(), 
     Ok(())
 }
 
+/// Writes the playground document as a standalone `.html` file straight into
+/// the user's desktop folder and returns the full path. An earlier export is
+/// never overwritten: a numbered name is picked instead.
+#[tauri::command]
+pub async fn save_html_to_desktop(data: String) -> Result<String, String> {
+    blocking(move || write_html_to_desktop(&data)).await
+}
+
+fn write_html_to_desktop(data: &str) -> Result<String, String> {
+    let dirs =
+        directories::UserDirs::new().ok_or_else(|| "تعذر تحديد مجلد المستخدم".to_string())?;
+    let dir = dirs
+        .desktop_dir()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| dirs.home_dir().to_path_buf());
+    std::fs::create_dir_all(&dir).map_err(|err| format!("تعذر الوصول إلى سطح المكتب: {err}"))?;
+    let mut path = dir.join("noterust-page.html");
+    let mut attempt = 1;
+    while path.exists() {
+        attempt += 1;
+        path = dir.join(format!("noterust-page-{attempt}.html"));
+    }
+    std::fs::write(&path, data).map_err(|err| format!("تعذر حفظ الملف: {err}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 /// Reports how long the window took to become usable, so the log shows whether
 /// a slow start comes from the database or from the frontend.
 ///

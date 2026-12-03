@@ -138,6 +138,17 @@
     }, 500);
   }
 
+  /** Saves the whole document straight into the desktop folder (desktop app). */
+  async function saveToDesktop() {
+    persistCode(code);
+    try {
+      const path = await api.saveHtmlToDesktop(code);
+      toast(`تم حفظ الملف على سطح المكتب: ${path}`);
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), "error");
+    }
+  }
+
   function download() {
     const blob = new Blob([code], { type: "text/html;charset=utf-8" });
     const link = document.createElement("a");
@@ -203,6 +214,9 @@
       <input type="checkbox" bind:checked={autoRun} /> تحديث تلقائي أثناء الكتابة
     </label>
     <span class="spacer"></span>
+    <button class="btn small primary" on:click={saveToDesktop}>
+      <Icon name="exportIcon" size={13} /> حفظ على سطح المكتب
+    </button>
     <button class="btn small" on:click={download}>تنزيل .html</button>
     <button class="btn small" on:click={() => fileInput?.click()}>فتح ملف</button>
     <button class="btn small ghost" on:click={resetExample}>مثال</button>

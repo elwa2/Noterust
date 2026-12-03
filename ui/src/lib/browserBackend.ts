@@ -1122,6 +1122,20 @@ function handle(command: string, args: Args): unknown {
       return state.htmlLab;
     case "set_html_preview":
       return null;
+    case "save_html_to_desktop": {
+      // The browser preview has no desktop folder: fall back to a download.
+      if (typeof document !== "undefined") {
+        const url = URL.createObjectURL(
+          new Blob([String(args.data ?? "")], { type: "text/html;charset=utf-8" }),
+        );
+        const link = document.createElement("a");
+        link.download = "noterust-page.html";
+        link.href = url;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+      }
+      return "noterust-page.html";
+    }
 
     // Attachments ----------------------------------------------------------
     case "save_attachment": {
