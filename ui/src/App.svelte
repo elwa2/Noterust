@@ -392,6 +392,11 @@
     }
 
     await listReady;
+    const pendingNote = await api.takePendingNote().catch(() => null);
+    if (pendingNote !== null) {
+      await store.setView("notes");
+      await store.openNote(pendingNote);
+    }
     void api.uiReady("notes").catch(() => undefined);
     void settingsReady.catch(() => undefined);
     await openPendingFiles();

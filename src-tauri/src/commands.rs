@@ -38,6 +38,8 @@ pub struct AppState {
     pub watchers: Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>,
     /// Files passed on the command line / to a second instance.
     pub pending_open: Arc<Mutex<Vec<String>>>,
+    /// Note to show when the main window is recreated from a sticky window.
+    pub pending_note: Arc<Mutex<Option<i64>>>,
     /// Window geometry saved before entering the small "sticky note" mode.
     pub compact_restore: Arc<Mutex<Option<CompactGeometry>>>,
     /// Latest HTML playground document served to the preview frame.
@@ -1663,16 +1665,47 @@ pub(crate) fn forget_sticky_window(app: &AppHandle, label: &str) {
     });
 }
 
+/// Recreates the main window from its config after it was closed while a
+/// sticky note kept the process alive.
+pub(crate) fn recreate_main_window(app: &AppHandle) -> Result<(), String> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .cloned()
+        .ok_or_else(|| "إعدادات النافذة الرئيسية غير موجودة".to_string())?;
+    let window = tauri::WebviewWindowBuilder::from_config(app, &config)
+        .map_err(|err| err.to_string())?
+        .build()
+        .map_err(|err| err.to_string())?;
+    let _ = window.set_focus();
+    Ok(())
+}
+
 /// Brings the main window forward on a note (used by the sticky window).
 #[tauri::command]
 pub async fn open_note_in_main(app: AppHandle, note_id: i64) -> Result<(), String> {
-    let _ = app.emit_to("main", "open-note", note_id);
     if let Some(main) = app.get_webview_window("main") {
+        let _ = app.emit_to("main", "open-note", note_id);
         let _ = main.show();
         let _ = main.unminimize();
         let _ = main.set_focus();
+        return Ok(());
     }
-    Ok(())
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut pending) = state.pending_note.lock() {
+            *pending = Some(note_id);
+        }
+    }
+    recreate_main_window(&app)
+}
+
+/// Returns and clears the note a sticky window asked the new main window to open.
+#[tauri::command]
+pub fn take_pending_note(state: State<'_, AppState>) -> Option<i64> {
+    state.pending_note.lock().ok().and_then(|mut slot| slot.take())
 }
 
 /// Extensions accepted for pasted images, normalized (`jpeg` becomes `jpg`).

@@ -45,6 +45,8 @@
   /** The note `content` currently belongs to, used to flush edits on tab switches. */
   let loadedNote: Note | null = null;
   let dirty = false;
+  /** Grows on every edit so a slow save cannot mark newer text as saved. */
+  let saveRevision = 0;
   let textarea: HTMLTextAreaElement | null = null;
   /** Caret and scroll of the textarea, so minimizing the window and coming
       back never sends the cursor to the start of the note. */
@@ -63,8 +65,10 @@
   let redoStack: string[] = [];
   /** The text as of the last recorded undo step. */
   let undoMark = "";
-  /** When the last edit happened, so one burst of typing is one undo step. */
+  /** When the last edit happened, so a burst of typing is one undo step. */
   let lastEditAt = 0;
+  /** Insertion, deletion and other edits never merge into the same step. */
+  let lastEditKind: "insert" | "delete" | "other" = "other";
 
   /** Session passwords for notes unlocked during this run. */
   let passwords: Record<number, string> = {};
@@ -252,8 +256,10 @@
       const password = passwords[current.id];
       if (!password) {
         content = "";
+        dirty = false;
         saveStatus.set("saved");
         resetHistory();
+        if (preview) refreshPreview();
         return;
       }
       try {
@@ -265,7 +271,9 @@
         unlockError = "تعذر فك القفل";
         store.toast(store.errorMessage(error), "error");
       }
+      dirty = false;
       resetHistory();
+      if (preview) refreshPreview();
       return;
     }
     content = current.content;
@@ -279,6 +287,7 @@
       void refreshHtmlPreview(content);
     } else {
       htmlPreviewUrl = "";
+      if (preview) refreshPreview();
     }
   }
 
@@ -296,22 +305,63 @@
   /** Flags the note as unsaved and queues the debounced write. */
   function scheduleAutosave() {
     dirty = true;
+    saveRevision += 1;
     saveStatus.set("unsaved");
     scheduleSave();
   }
 
-  /** Remembers the text a change started from. Typing bursts collapse into one
-      undo step; a formatting button always starts a new one. */
+  /** The single inserted or removed character between two snapshots. */
+  function singleCharEdit(
+    before: string,
+    after: string,
+  ): { kind: "insert" | "delete"; char: string } | null {
+    if (after.length === before.length + 1) {
+      let index = 0;
+      while (index < before.length && before[index] === after[index]) index += 1;
+      if (before.slice(index) === after.slice(index + 1)) {
+        return { kind: "insert", char: after[index] };
+      }
+    } else if (before.length === after.length + 1) {
+      let index = 0;
+      while (index < after.length && after[index] === before[index]) index += 1;
+      if (after.slice(index) === before.slice(index + 1)) {
+        return { kind: "delete", char: before[index] };
+      }
+    }
+    return null;
+  }
+
+  function pushUndo(snapshot: string) {
+    if (undoStack[undoStack.length - 1] === snapshot) return;
+    undoStack.push(snapshot);
+    if (undoStack.length > 200) undoStack.shift();
+  }
+
+  /** Remembers the text a change started from. Typing is grouped by word and
+      by pauses; a paste, formatting button or deletion starts its own step. */
   function recordHistory(typing: boolean) {
     if (content === undoMark) return;
     const now = Date.now();
-    const sameBurst = typing && now - lastEditAt < 700 && undoStack.length > 0;
-    if (!sameBurst) {
-      undoStack.push(undoMark);
-      if (undoStack.length > 200) undoStack.shift();
-    }
+    const change = singleCharEdit(undoMark, content);
+    const kind = change?.kind ?? "other";
+    const continuing =
+      typing &&
+      lastEditAt > 0 &&
+      now - lastEditAt < 900 &&
+      undoStack.length > 0 &&
+      change !== null &&
+      kind === lastEditKind;
+    // The first non-space character after a space or a line break begins a
+    // new word, so one Ctrl+Z removes one word instead of the whole note.
+    const newWord =
+      kind === "insert" &&
+      change !== null &&
+      !/[\s\u00A0]/.test(change.char) &&
+      /[\s\u00A0]$/.test(undoMark);
+    if (!continuing || newWord) pushUndo(undoMark);
     undoMark = content;
     lastEditAt = now;
+    lastEditKind = kind;
     redoStack = [];
   }
 
@@ -320,10 +370,10 @@
       would otherwise leave the half-finished text on the undo stack. */
   function recordHistoryFrom(before: string) {
     if (before === content) return;
-    undoStack.push(before);
-    if (undoStack.length > 200) undoStack.shift();
+    pushUndo(before);
     undoMark = content;
     lastEditAt = Date.now();
+    lastEditKind = "other";
     redoStack = [];
   }
 
@@ -333,6 +383,7 @@
     redoStack = [];
     undoMark = content;
     lastEditAt = 0;
+    lastEditKind = "other";
   }
 
   /** Puts one history snapshot back and keeps the shown editor in sync. */
@@ -341,6 +392,7 @@
     void restoreHistoryImages(text);
     undoMark = text;
     lastEditAt = 0;
+    lastEditKind = "other";
     scheduleAutosave();
     if (preview) {
       refreshPreview();
@@ -455,21 +507,33 @@
       return;
     }
     clearTimeout(saveTimer);
+    const revision = saveRevision;
+    const text = content;
     saveStatus.set("saving");
     try {
       let updated: Note;
       if (current.isLocked && sessionPassword) {
-        updated = await api.saveLockedNote(current.id, sessionPassword, content);
+        updated = await api.saveLockedNote(current.id, sessionPassword, text);
       } else if (current.sourcePath) {
-        updated = await api.saveExternalFile(current.id, content);
+        updated = await api.saveExternalFile(current.id, text);
       } else {
-        updated = await api.updateNoteContent(current.id, content);
+        updated = await api.updateNoteContent(current.id, text);
       }
-      loadedKey = `${updated.id}:${passwords[updated.id] ?? ""}`;
+      const sameNote = note?.id === current.id;
+      if (sameNote && revision !== saveRevision) {
+        // The user kept typing while the write was running. Never mark the
+        // newer text as saved; queue one more write for it.
+        saveStatus.set("unsaved");
+        scheduleSave();
+        return;
+      }
       store.updateTab(updated);
-      dirty = false;
-      lastSavedAt.set(Date.now());
-      saveStatus.set("saved");
+      if (sameNote) {
+        loadedKey = `${updated.id}:${passwords[updated.id] ?? ""}`;
+        dirty = false;
+        lastSavedAt.set(Date.now());
+        saveStatus.set("saved");
+      }
       scheduleListRefresh();
     } catch (error) {
       saveStatus.set("error");
@@ -2228,7 +2292,12 @@
     readerEditing = false;
     // The picture nodes are rebuilt, so any earlier pick is gone with them.
     selectedImage = null;
-    previewHtml = renderMarkdown(content, imageAssets);
+    const html = renderMarkdown(content, imageAssets);
+    previewHtml = html;
+    // Svelte skips {@html} when the string is unchanged. Typing in the preview
+    // changes the DOM while previewHtml stays old, so an undo back to the old
+    // text (often empty) must write the DOM itself or stale lines stay visible.
+    if (readerEl && readerEl.innerHTML !== html) readerEl.innerHTML = html;
     void tick().then(() => {
       layoutImages();
       void refreshReader();

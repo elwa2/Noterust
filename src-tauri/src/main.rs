@@ -229,6 +229,8 @@ fn main() {
                     let _ = window.show();
                     let _ = window.unminimize();
                     let _ = window.set_focus();
+                } else if let Err(err) = commands::recreate_main_window(app) {
+                    tracing::error!("failed to reopen main window: {err}");
                 }
             },
         ))
@@ -240,6 +242,7 @@ fn main() {
                 app: app.handle().clone(),
                 watchers: Arc::new(Mutex::new(HashMap::new())),
                 pending_open: pending.clone(),
+                pending_note: Arc::new(Mutex::new(None)),
                 compact_restore: Arc::new(Mutex::new(None)),
                 html_preview: Arc::new(Mutex::new(String::new())),
             };
@@ -379,6 +382,7 @@ fn main() {
             commands::close_sticky_note,
             commands::list_sticky_notes,
             commands::open_note_in_main,
+            commands::take_pending_note,
             commands::save_board,
             commands::load_board,
             commands::save_html_lab,

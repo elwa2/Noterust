@@ -1125,6 +1125,8 @@ function handle(command: string, args: Args): unknown {
       return [];
     case "open_note_in_main":
       return null;
+    case "take_pending_note":
+      return null;
     case "save_board":
       state.board = String(args.data ?? "");
       commit();

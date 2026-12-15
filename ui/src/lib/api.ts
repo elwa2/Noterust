@@ -188,6 +188,7 @@ export const api = {
   closeStickyNote: () => call<void>("close_sticky_note"),
   listStickyNotes: () => call<number[]>("list_sticky_notes"),
   openNoteInMain: (noteId: number) => call<void>("open_note_in_main", { noteId }),
+  takePendingNote: () => call<number | null>("take_pending_note"),
   /** Opens an http(s) address in the system's default browser. */
   openExternal: (url: string) => call<void>("open_external", { url }),
   /** Logs how long the cold start took, from the process start. */
