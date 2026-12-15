@@ -27,11 +27,13 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import io
 import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import time
@@ -337,24 +339,53 @@ def api(
     if token:
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with _OPENER.open(request, timeout=60) as response:
-            body = response.read()
-            if not body:
+    transient_http = {429, 500, 502, 503, 504}
+    attempts = 8
+    for attempt in range(1, attempts + 1):
+        try:
+            with _OPENER.open(request, timeout=60) as response:
+                body = response.read()
+                if not body:
+                    return None
+                return json.loads(body.decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")[:400]
+            if soft_404 and error.code == 404:
                 return None
-            return json.loads(body.decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", "replace")[:400]
-        if soft_404 and error.code == 404:
-            return None
-        if error.code in (401, 403, 404):
-            die(
-                f"GitHub رفض الطلب ({error.code}) على {path}.\n"
-                f"غالبًا التوكن بلا صلاحية كافية (محتاج repo + workflow).\n{detail}"
-            )
-        die(f"خطأ من GitHub ({error.code}) على {path}:\n{detail}")
-    except urllib.error.URLError as error:
-        die(f"مش قادر أوصل لـ GitHub: {error.reason}")
+            if error.code in transient_http and attempt < attempts:
+                delay = min(20, 2 * attempt)
+                say(f"\r   ! GitHub {error.code} — إعادة المحاولة بعد {delay} ث …    ", flush=True)
+                time.sleep(delay)
+                continue
+            if error.code in (401, 403, 404):
+                die(
+                    f"GitHub رفض الطلب ({error.code}) على {path}.\n"
+                    f"غالبًا التوكن بلا صلاحية كافية (محتاج repo + workflow).\n{detail}"
+                )
+            die(f"خطأ من GitHub ({error.code}) على {path}:\n{detail}")
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            ssl.SSLError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+        ) as error:
+            reason = getattr(error, "reason", error)
+            if attempt < attempts:
+                delay = min(20, 2 * attempt)
+                say(
+                    f"\r   ! انقطاع الاتصال ({reason}) — إعادة المحاولة {attempt}/{attempts - 1} بعد {delay} ث …    ",
+                    flush=True,
+                )
+                time.sleep(delay)
+                continue
+            die(f"مش قادر أوصل لـ GitHub: {reason}")
+        except json.JSONDecodeError:
+            if attempt < attempts:
+                time.sleep(3)
+                continue
+            die(f"رد غير مفهوم من GitHub على {path}.")
 
 
 def download(url: str, destination: Path, with_auth: bool = True) -> Path:
@@ -365,27 +396,53 @@ def download(url: str, destination: Path, with_auth: bool = True) -> Path:
     request = urllib.request.Request(url, headers=headers)
     destination.parent.mkdir(parents=True, exist_ok=True)
     show_progress = sys.stdout.isatty()
-    try:
-        with _OPENER.open(request, timeout=300) as response, destination.open("wb") as handle:
-            total = int(response.headers.get("Content-Length") or 0)
-            done = 0
-            while True:
-                chunk = response.read(256 * 1024)
-                if not chunk:
-                    break
-                handle.write(chunk)
-                done += len(chunk)
+    attempts = 6
+    for attempt in range(1, attempts + 1):
+        try:
+            with _OPENER.open(request, timeout=300) as response, destination.open("wb") as handle:
+                total = int(response.headers.get("Content-Length") or 0)
+                done = 0
+                while True:
+                    chunk = response.read(256 * 1024)
+                    if not chunk:
+                        break
+                    handle.write(chunk)
+                    done += len(chunk)
+                    if total and show_progress:
+                        percent = done * 100 // total
+                        sys.stdout.write(
+                            f"\r   ⬇ {destination.name} — {percent}% من {human_size(total)}   "
+                        )
+                        sys.stdout.flush()
+                if total and done < total:
+                    raise ConnectionError(f"اكتمل {done} من {total} بايت")
                 if total and show_progress:
-                    percent = done * 100 // total
-                    sys.stdout.write(
-                        f"\r   ⬇ {destination.name} — {percent}% من {human_size(total)}   "
-                    )
+                    sys.stdout.write("\r" + " " * 70 + "\r")
                     sys.stdout.flush()
-            if total and show_progress:
-                sys.stdout.write("\r" + " " * 70 + "\r")
-                sys.stdout.flush()
-    except urllib.error.HTTPError as error:
-        die(f"فشل تنزيل {destination.name} ({error.code}).")
+            return destination
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", "replace")[:200]
+            if error.code in (429, 500, 502, 503, 504) and attempt < attempts:
+                time.sleep(min(20, 3 * attempt))
+                continue
+            die(f"فشل تنزيل {destination.name} ({error.code}). {detail}")
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            ssl.SSLError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+        ) as error:
+            if attempt < attempts:
+                delay = min(20, 3 * attempt)
+                say(
+                    f"\r   ! انقطاع أثناء تنزيل {destination.name} — إعادة المحاولة {attempt}/{attempts - 1} بعد {delay} ث …    ",
+                    flush=True,
+                )
+                time.sleep(delay)
+                continue
+            die(f"فشل تنزيل {destination.name}: {getattr(error, 'reason', error)}")
     return destination
 
 
