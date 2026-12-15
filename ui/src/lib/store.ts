@@ -61,10 +61,22 @@ export function toast(
   }, durationMs ?? (action ? 6500 : 3800));
 }
 
+/** Storage key for the mode the last session ended in. */
+const COMPACT_KEY = "noterust.compact";
+
+/** True when the last session was closed in the small sticky mode. */
+function storedCompact(): boolean {
+  try {
+    return localStorage.getItem(COMPACT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
 /** Window pinned above every other program on the desktop. */
-export const alwaysOnTop = writable(false);
+export const alwaysOnTop = writable(storedCompact());
 /** Small "sticky note" mode: only the open note, always on top. */
-export const compact = writable(false);
+export const compact = writable(storedCompact());
 
 export async function setAlwaysOnTop(value: boolean) {
   try {
@@ -92,17 +104,49 @@ export async function setCompact(value: boolean) {
   }
 }
 
-/** Storage key for the mode the last session ended in. */
-const COMPACT_KEY = "noterust.compact";
+/** True when the app was closed as a small sticky-mode window. */
+export function wasCompactAtExit(): boolean {
+  return storedCompact();
+}
 
-/** True when the app was closed as a sticky note; the flag is cleared as read. */
-export function takeCompactFlag(): boolean {
+/** Re-enters the small mode after a launch that ended in it. */
+export async function restoreCompactSession() {
+  compact.set(true);
+  alwaysOnTop.set(true);
   try {
-    const wasCompact = localStorage.getItem(COMPACT_KEY) === "1";
-    if (wasCompact) localStorage.setItem(COMPACT_KEY, "0");
-    return wasCompact;
+    await api.setCompactMode(true, true);
   } catch {
-    return false;
+    /* the compact UI still works even if the window call fails */
+  }
+}
+
+/** Opens one note in its own small yellow sticky window. */
+export async function openStickyNote(id: number) {
+  try {
+    await api.openStickyNote(id);
+  } catch (error) {
+    toast(errorMessage(error), "error");
+  }
+}
+
+/** Creates a new note and opens it straight away as a small sticky window. */
+export async function createStickyNote() {
+  try {
+    const note = await api.createNote(null);
+    await api.openStickyNote(note.id);
+    await refreshAll();
+  } catch (error) {
+    toast(errorMessage(error), "error");
+  }
+}
+
+/** Reopens every sticky window that was open when the app last closed. */
+export async function reopenStickyNotes() {
+  try {
+    const ids = await api.listStickyNotes();
+    for (const id of ids) await api.openStickyNote(id);
+  } catch {
+    /* nothing to reopen */
   }
 }
 

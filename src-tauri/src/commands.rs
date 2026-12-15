@@ -1413,22 +1413,81 @@ pub fn set_always_on_top(window: tauri::Window, value: bool) -> Result<(), Strin
         .map_err(|err| err.to_string())
 }
 
+/// Geometry of the normal window, kept in the settings table so leaving the
+/// small mode after a restart still returns to the old size and position.
+const COMPACT_RESTORE_KEY: &str = "compact_restore_geometry";
+/// Notes that currently have their own small sticky window open.
+const OPEN_STICKIES_KEY: &str = "open_stickies";
+
+fn parse_geometry(raw: Option<String>) -> Option<CompactGeometry> {
+    raw.and_then(|value| serde_json::from_str::<CompactGeometry>(&value).ok())
+}
+
+fn normal_window_size(window: &tauri::Window) -> (f64, f64) {
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    match monitor {
+        Some(monitor) => {
+            let width = (monitor.size().width as f64 / scale) * 0.9;
+            let height = (monitor.size().height as f64 / scale) * 0.86;
+            (width.clamp(900.0, 1280.0), height.clamp(560.0, 820.0))
+        }
+        None => (1280.0, 820.0),
+    }
+}
+
 /// Turns the window into a small, light "sticky note" panel: only the open
 /// note, always on top, parked at the top-right corner of the current monitor.
 #[tauri::command]
-pub fn set_compact_mode(
+pub async fn set_compact_mode(
     state: State<'_, AppState>,
     window: tauri::Window,
     value: bool,
+    startup: Option<bool>,
 ) -> Result<(), String> {
+    let startup = startup.unwrap_or(false);
     if value {
+        if startup {
+            // The window-state plugin already restored the small box from the
+            // last session. Keep that place, pin it and load the geometry the
+            // full window had before it was made small.
+            window
+                .set_min_size(Some(tauri::LogicalSize::new(320.0, 260.0)))
+                .map_err(|err| err.to_string())?;
+            window
+                .set_always_on_top(true)
+                .map_err(|err| err.to_string())?;
+            let db = state.db.clone();
+            let stored = db_call(db, |db| {
+                noterust_db::settings::get(db.conn(), COMPACT_RESTORE_KEY)
+            })
+            .await?;
+            if let Ok(mut restore) = state.compact_restore.lock() {
+                *restore = parse_geometry(stored);
+            }
+            let _ = window.set_focus();
+            return Ok(());
+        }
         // Size and position are saved as inner geometry because `set_size`
         // applies the client area, which restores the box exactly.
         let size = window.inner_size().map_err(|err| err.to_string())?;
         let position = window.outer_position().map_err(|err| err.to_string())?;
         let maximized = window.is_maximized().unwrap_or(false);
+        let geometry: CompactGeometry =
+            (position.x, position.y, size.width, size.height, maximized);
         if let Ok(mut restore) = state.compact_restore.lock() {
-            *restore = Some((position.x, position.y, size.width, size.height, maximized));
+            *restore = Some(geometry);
+        }
+        if let Ok(json) = serde_json::to_string(&geometry) {
+            let db = state.db.clone();
+            let _ = db_call(db, move |db| {
+                noterust_db::settings::set(db.conn(), COMPACT_RESTORE_KEY, &json)
+            })
+            .await;
         }
         let _ = window.unmaximize();
         window
@@ -1456,14 +1515,30 @@ pub fn set_compact_mode(
     }
 
     window.set_always_on_top(false).ok();
-    window
-        .set_min_size(Some(tauri::LogicalSize::new(900.0, 560.0)))
-        .map_err(|err| err.to_string())?;
-    let restore = state
+    let mut restore = state
         .compact_restore
         .lock()
         .ok()
         .and_then(|mut slot| slot.take());
+    if restore.is_none() {
+        let db = state.db.clone();
+        let stored = db_call(db, |db| {
+            noterust_db::settings::get(db.conn(), COMPACT_RESTORE_KEY)
+        })
+        .await
+        .unwrap_or(None);
+        restore = parse_geometry(stored);
+    }
+    {
+        let db = state.db.clone();
+        let _ = db_call(db, |db| {
+            noterust_db::settings::set(db.conn(), COMPACT_RESTORE_KEY, "")
+        })
+        .await;
+    }
+    window
+        .set_min_size(Some(tauri::LogicalSize::new(900.0, 560.0)))
+        .map_err(|err| err.to_string())?;
     if let Some((x, y, width, height, maximized)) = restore {
         window
             .set_size(tauri::PhysicalSize::new(width, height))
@@ -1474,6 +1549,128 @@ pub fn set_compact_mode(
         if maximized {
             let _ = window.maximize();
         }
+    } else {
+        let (width, height) = normal_window_size(&window);
+        window
+            .set_size(tauri::LogicalSize::new(width, height))
+            .map_err(|err| err.to_string())?;
+        let _ = window.center();
+    }
+    let _ = window.set_focus();
+    Ok(())
+}
+
+/// Ids of the notes that had an open sticky window in the saved session.
+fn open_sticky_list(db: &noterust_db::Db) -> Result<Vec<i64>, DbError> {
+    let raw = noterust_db::settings::get(db.conn(), OPEN_STICKIES_KEY)?.unwrap_or_default();
+    Ok(serde_json::from_str::<Vec<i64>>(&raw).unwrap_or_default())
+}
+
+fn save_open_sticky_list(db: &noterust_db::Db, ids: &[i64]) -> Result<(), DbError> {
+    let raw = serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_string());
+    noterust_db::settings::set(db.conn(), OPEN_STICKIES_KEY, &raw)
+}
+
+/// Opens one note in its own small, yellow sticky window. A second click
+/// brings the existing window back instead of opening a copy of the note.
+#[tauri::command]
+pub async fn open_sticky_note(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: i64,
+) -> Result<(), String> {
+    let label = format!("sticky-{note_id}");
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let (base_x, base_y) = match app.get_webview_window("main") {
+        Some(main) => main
+            .outer_position()
+            .map(|pos| (pos.x, pos.y))
+            .unwrap_or((120, 80)),
+        None => (120, 80),
+    };
+    let count = app
+        .webview_windows()
+        .keys()
+        .filter(|name| name.starts_with("sticky-"))
+        .count() as i32;
+    let offset = (count % 8) * 26;
+    let window = tauri::WebviewWindowBuilder::new(
+        &app,
+        &label,
+        tauri::WebviewUrl::App(format!("index.html?sticky={note_id}").into()),
+    )
+    .title("NoteRust — ملاحظة صغيرة")
+    .inner_size(340.0, 320.0)
+    .min_inner_size(220.0, 160.0)
+    .position((base_x + 48 + offset) as f64, (base_y + 48 + offset) as f64)
+    .decorations(false)
+    .always_on_top(true)
+    .resizable(true)
+    .build()
+    .map_err(|err| err.to_string())?;
+    let _ = window.set_focus();
+
+    let db = state.db.clone();
+    let _ = db_call(db, move |db| {
+        let mut ids = open_sticky_list(db)?;
+        if !ids.contains(&note_id) {
+            ids.push(note_id);
+            save_open_sticky_list(db, &ids)?;
+        }
+        Ok(())
+    })
+    .await;
+    Ok(())
+}
+
+/// Closes the calling sticky window. The window-destroyed hook forgets it.
+#[tauri::command]
+pub fn close_sticky_note(window: tauri::Window) -> Result<(), String> {
+    window.close().map_err(|err| err.to_string())
+}
+
+/// Notes whose sticky windows should open again with the next session.
+#[tauri::command]
+pub async fn list_sticky_notes(state: State<'_, AppState>) -> Result<Vec<i64>, String> {
+    let db = state.db.clone();
+    db_call(db, |db| open_sticky_list(db)).await
+}
+
+/// Forgets a sticky window that closed, however it was closed.
+pub(crate) fn forget_sticky_window(app: &AppHandle, label: &str) {
+    let Some(note_id) = label
+        .strip_prefix("sticky-")
+        .and_then(|raw| raw.parse::<i64>().ok())
+    else {
+        return;
+    };
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let db = state.db.clone();
+    let _ = db.call(move |db| {
+        let mut ids = open_sticky_list(db)?;
+        if ids.contains(&note_id) {
+            ids.retain(|item| *item != note_id);
+            save_open_sticky_list(db, &ids)?;
+        }
+        Ok(())
+    });
+}
+
+/// Brings the main window forward on a note (used by the sticky window).
+#[tauri::command]
+pub async fn open_note_in_main(app: AppHandle, note_id: i64) -> Result<(), String> {
+    let _ = app.emit_to("main", "open-note", note_id);
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.show();
+        let _ = main.unminimize();
+        let _ = main.set_focus();
     }
     Ok(())
 }

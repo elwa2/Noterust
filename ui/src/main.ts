@@ -7,6 +7,7 @@ import "@fontsource/ibm-plex-sans-arabic/600.css";
 import "@fontsource/ibm-plex-sans-arabic/700.css";
 import "./app.css";
 import App from "./App.svelte";
+import StickyNote from "./components/StickyNote.svelte";
 
 const target = document.getElementById("app");
 if (!target) {
@@ -23,7 +24,13 @@ async function start() {
     const { installBrowserBackend } = await import("./lib/browserBackend");
     installBrowserBackend();
   }
-  mount(App, { target });
+  const stickyParam = new URLSearchParams(window.location.search).get("sticky");
+  const stickyId = stickyParam ? Number(stickyParam) : 0;
+  if (Number.isInteger(stickyId) && stickyId > 0) {
+    mount(StickyNote, { target, props: { noteId: stickyId } });
+  } else {
+    mount(App, { target });
+  }
   // The app owns the window now: the startup skeleton has done its job.
   document.getElementById("boot")?.remove();
 }

@@ -46,6 +46,17 @@
   let loadedNote: Note | null = null;
   let dirty = false;
   let textarea: HTMLTextAreaElement | null = null;
+  /** Caret and scroll of the textarea, so minimizing the window and coming
+      back never sends the cursor to the start of the note. */
+  let savedCaret: {
+    id: number | null;
+    start: number;
+    end: number;
+    scrollTop: number;
+    value: string;
+  } | null = null;
+  let restoreCaretOnFocus = false;
+  let lastPointerAt = 0;
 
   /** Content snapshots behind Ctrl+Z / Ctrl+Y, oldest first. */
   let undoStack: string[] = [];
@@ -1352,6 +1363,7 @@
     content = (event.currentTarget as HTMLTextAreaElement).value;
     markDirty(true);
     updateSlash();
+    rememberCaret();
   }
 
   /** Typing in the rendered preview writes Markdown back into the note. */
@@ -1595,15 +1607,74 @@
     handleHistoryKeys(event);
   }
 
+  /** Remembers where the caret sits in the raw editor. */
+  function rememberCaret() {
+    if (!textarea) return;
+    savedCaret = {
+      id: note?.id ?? null,
+      start: textarea.selectionStart,
+      end: textarea.selectionEnd,
+      scrollTop: textarea.scrollTop,
+      value: textarea.value,
+    };
+  }
+
+  /** The window lost focus (minimize, desktop, another app): keep the caret. */
+  function onEditorWindowBlur() {
+    if (textarea) rememberCaret();
+    restoreCaretOnFocus = !!savedCaret && savedCaret.id === (note?.id ?? null);
+  }
+
+  /** A click after coming back decides the caret itself; remember when. */
+  function onEditorPointerDown() {
+    lastPointerAt = Date.now();
+  }
+
+  /** Back in the app: WebView2 can put the focused textarea at offset 0, so
+      put the remembered caret back once the focus settles. */
+  function onEditorWindowFocus() {
+    if (!restoreCaretOnFocus) return;
+    restoreCaretOnFocus = false;
+    const saved = savedCaret;
+    if (!saved) return;
+    setTimeout(() => {
+      // A fresh click places the caret itself: never override it.
+      if (Date.now() - lastPointerAt < 200) return;
+      if (!textarea || !saved) return;
+      if (saved.id !== (note?.id ?? null)) return;
+      if (textarea.value !== saved.value) return;
+      const active = document.activeElement as HTMLElement | null;
+      const tag = active?.tagName ?? "";
+      if (
+        active !== textarea &&
+        (tag === "INPUT" || tag === "TEXTAREA" || active?.isContentEditable)
+      ) {
+        return;
+      }
+      const max = textarea.value.length;
+      const start = Math.min(Math.max(saved.start, 0), max);
+      const end = Math.min(Math.max(saved.end, start), max);
+      textarea.focus({ preventScroll: true });
+      textarea.setSelectionRange(start, end);
+      textarea.scrollTop = saved.scrollTop;
+    }, 0);
+  }
+
   onMount(() => {
     window.addEventListener("noterust:attach-image", onAttachedImage);
     window.addEventListener("keydown", onPasteShortcut, true);
     window.addEventListener("keydown", onWindowHistoryKey);
+    window.addEventListener("blur", onEditorWindowBlur);
+    window.addEventListener("focus", onEditorWindowFocus);
+    window.addEventListener("pointerdown", onEditorPointerDown, true);
     document.addEventListener("selectionchange", rememberReaderCaret);
     return () => {
       window.removeEventListener("noterust:attach-image", onAttachedImage);
       window.removeEventListener("keydown", onPasteShortcut, true);
       window.removeEventListener("keydown", onWindowHistoryKey);
+      window.removeEventListener("blur", onEditorWindowBlur);
+      window.removeEventListener("focus", onEditorWindowFocus);
+      window.removeEventListener("pointerdown", onEditorPointerDown, true);
       document.removeEventListener("selectionchange", rememberReaderCaret);
       clearTimeout(plainPasteTimer);
     };
@@ -2591,6 +2662,16 @@
       >
       <button
         class="icon-btn"
+        title="فتح كملاحظة صغيرة (استيكي)"
+        on:click={() => {
+          if (!note) return;
+          void saveNow();
+          void store.openStickyNote(note.id);
+        }}
+      ><Icon name="notes" /></button
+      >
+      <button
+        class="icon-btn"
         title={note.isLocked ? "إدارة القفل" : "قفل الملاحظة"}
         class:active={note.isLocked}
         on:click={() => (lockMode = note!.isLocked ? "remove" : "lock")}><Icon name="lock" /></button
@@ -2835,7 +2916,14 @@
             on:paste={onTextareaPaste}
             on:keydown={onTextareaKeydown}
             on:wheel={onWheel}
-            on:blur={() => dirty && void saveNow()}
+            on:focus={rememberCaret}
+            on:keyup={rememberCaret}
+            on:click={rememberCaret}
+            on:select={rememberCaret}
+            on:blur={() => {
+              rememberCaret();
+              if (dirty) void saveNow();
+            }}
           ></textarea>
 
           {#if slashOpen}

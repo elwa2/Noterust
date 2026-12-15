@@ -201,6 +201,11 @@ fn main() {
         // Signed updates from the GitHub releases feed (see tauri.conf.json).
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                commands::forget_sticky_window(window.app_handle(), window.label());
+            }
+        })
         .plugin(tauri_plugin_single_instance::init(
             move |app, argv, _cwd| {
                 // The forwarded command line starts with the executable itself;
@@ -370,6 +375,10 @@ fn main() {
             commands::set_window_title,
             commands::set_always_on_top,
             commands::set_compact_mode,
+            commands::open_sticky_note,
+            commands::close_sticky_note,
+            commands::list_sticky_notes,
+            commands::open_note_in_main,
             commands::save_board,
             commands::load_board,
             commands::save_html_lab,

@@ -182,7 +182,12 @@ export const api = {
   discardExternalLink: (id: number) => call<Note>("discard_external_link", { id }),
   setWindowTitle: (title: string) => call<void>("set_window_title", { title }),
   setAlwaysOnTop: (value: boolean) => call<void>("set_always_on_top", { value }),
-  setCompactMode: (value: boolean) => call<void>("set_compact_mode", { value }),
+  setCompactMode: (value: boolean, startup = false) =>
+    call<void>("set_compact_mode", { value, startup }),
+  openStickyNote: (noteId: number) => call<void>("open_sticky_note", { noteId }),
+  closeStickyNote: () => call<void>("close_sticky_note"),
+  listStickyNotes: () => call<number[]>("list_sticky_notes"),
+  openNoteInMain: (noteId: number) => call<void>("open_note_in_main", { noteId }),
   /** Opens an http(s) address in the system's default browser. */
   openExternal: (url: string) => call<void>("open_external", { url }),
   /** Logs how long the cold start took, from the process start. */

@@ -268,6 +268,10 @@
     const unlisteners = [
       listen<number>("file-changed", (event) => store.fileChangeNotice.set(event.payload)),
       listen("open-files", () => void openPendingFiles()),
+      listen<number>("open-note", (event) => {
+        void store.setView("notes");
+        void store.openNote(event.payload);
+      }),
       listen("new-note", () => void store.createNote()),
     ];
 
@@ -366,10 +370,13 @@
     // window is put back in place, so nothing waits for anything else.
     const listReady = store.refreshAll();
 
-    const stickyAtExit = store.takeCompactFlag();
-    // Anything narrower than the normal minimum can only come from a session
-    // that ended as a sticky note, so the window is put back to normal size.
-    if (stickyAtExit || window.innerWidth < 880) void leaveStickyWindow();
+    const stickyAtExit = store.wasCompactAtExit();
+    // A session closed in the small sticky mode opens in the same small mode.
+    if (stickyAtExit) void store.restoreCompactSession();
+    // Anything narrower than the normal minimum can only come from an older
+    // session that ended small without the saved flag: put it back to normal.
+    else if (window.innerWidth < 880) void leaveStickyWindow();
+    void store.reopenStickyNotes();
 
     if (session?.tabs?.length) {
       // Every tab is restored in one batch: waiting for each note in turn added
@@ -779,6 +786,14 @@
       <span class="tb-logo">N</span>
       <span class="tb-title">{windowTitle}</span>
       <div class="tb-actions" on:pointerdown|stopPropagation>
+        <button
+          class="tb-btn"
+          title="ملاحظة صغيرة جديدة (استيكي)"
+          aria-label="ملاحظة صغيرة جديدة"
+          on:click={() => void store.createStickyNote()}
+        >
+          <Icon name="notes" size={14} />
+        </button>
         <button class="tb-btn" title="تصغير" aria-label="تصغير" on:click={minimizeWindow}>
           <Icon name="minimize" size={14} />
         </button>

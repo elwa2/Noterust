@@ -1108,6 +1108,23 @@ function handle(command: string, args: Args): unknown {
       return null;
     case "set_compact_mode":
       return null;
+    case "open_sticky_note": {
+      if (typeof window !== "undefined") {
+        window.open(
+          `${window.location.pathname}?sticky=${Number(args.noteId)}`,
+          `sticky-${Number(args.noteId)}`,
+          "popup,width=340,height=320",
+        );
+      }
+      return null;
+    }
+    case "close_sticky_note":
+      if (typeof window !== "undefined") window.close();
+      return null;
+    case "list_sticky_notes":
+      return [];
+    case "open_note_in_main":
+      return null;
     case "save_board":
       state.board = String(args.data ?? "");
       commit();

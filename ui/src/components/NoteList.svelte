@@ -307,6 +307,16 @@
         <button class="ctx-item" on:click={() => { const id = menu!.note.id; closeMenu(); void store.openNote(id); }}>
           فتح
         </button>
+        <button
+          class="ctx-item"
+          on:click={() => {
+            const id = menu!.note.id;
+            closeMenu();
+            void store.openStickyNote(id);
+          }}
+        >
+          فتح كملاحظة صغيرة (استيكي)
+        </button>
         <button class="ctx-item" on:click={(event) => togglePin(menu!.note, event)}>
           {menu!.note.isPinned ? "إلغاء التثبيت" : "تثبيت"}
         </button>
