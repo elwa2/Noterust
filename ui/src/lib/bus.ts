@@ -9,6 +9,7 @@ export type EditorCommand =
   | "insert-date"
   | "toggle-wrap"
   | "toggle-preview"
+  | "toggle-focus"
   | "save"
   | "save-as"
   | "focus";

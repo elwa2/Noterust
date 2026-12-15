@@ -6,10 +6,14 @@
   export let content = "";
   export let note: Note | null = null;
   export let wrap = true;
+  export let selectedText = "";
 
   let words = 0;
   let chars = 0;
   let lines = 1;
+  let selectedWords = 0;
+  let selectedChars = 0;
+  let readingMinutes = 0;
   let measureTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** Notes longer than this are measured a beat after typing stops. */
@@ -35,12 +39,8 @@
     );
   }
 
-  /**
-   * Counts words, characters and lines in one pass over the text. The old
-   * version split the whole note into arrays on every keystroke, which is what
-   * made long notes feel heavy while typing.
-   */
-  function measure(text: string) {
+  /** Counts words, characters and lines in one pass over the text. */
+  function count(text: string): { words: number; chars: number; lines: number } {
     let wordCount = 0;
     let lineCount = 1;
     let inWord = false;
@@ -54,23 +54,37 @@
         wordCount += 1;
       }
     }
-    words = wordCount;
-    chars = text.length;
-    lines = lineCount;
+    return { words: wordCount, chars: text.length, lines: lineCount };
+  }
+
+  function measure(text: string, selection: string) {
+    const all = count(text);
+    words = all.words;
+    chars = all.chars;
+    lines = all.lines;
+    readingMinutes = all.words === 0 ? 0 : Math.max(1, Math.ceil(all.words / 200));
+    if (selection) {
+      const picked = count(selection);
+      selectedWords = picked.words;
+      selectedChars = picked.chars;
+    } else {
+      selectedWords = 0;
+      selectedChars = 0;
+    }
   }
 
   /** Small notes are measured at once; big ones after a short pause. */
-  function scheduleMeasure(text: string) {
-    if (text.length <= LIVE_LIMIT) {
+  function scheduleMeasure(text: string, selection: string) {
+    if (text.length <= LIVE_LIMIT && selection.length <= LIVE_LIMIT) {
       clearTimeout(measureTimer);
-      measure(text);
+      measure(text, selection);
       return;
     }
     clearTimeout(measureTimer);
-    measureTimer = setTimeout(() => measure(text), 250);
+    measureTimer = setTimeout(() => measure(text, selection), 250);
   }
 
-  $: scheduleMeasure(content);
+  $: scheduleMeasure(content, selectedText);
 
   onDestroy(() => clearTimeout(measureTimer));
 </script>
@@ -79,6 +93,14 @@
   <span title="عدد الكلمات">{displayDigits(words)} كلمة</span>
   <span title="عدد الأحرف">{displayDigits(chars)} حرف</span>
   <span title="عدد الأسطر">{displayDigits(lines)} سطر</span>
+  <span title="وقت القراءة المتوقع">
+    {#if readingMinutes > 0}≈ {displayDigits(readingMinutes)} دقيقة قراءة{:else}وقت القراءة —{/if}
+  </span>
+  {#if selectedChars > 0}
+    <span class="chip selection" title="عدد الكلمات والحروف في النص المحدد">
+      المحدد: {displayDigits(selectedWords)} كلمة · {displayDigits(selectedChars)} حرف
+    </span>
+  {/if}
   <span class="spacer"></span>
   {#if note?.sourcePath}
     <span class="chip" title={note.sourcePath}>📄 {note.encoding ?? "UTF-8"}</span>
@@ -108,5 +130,10 @@
     border-radius: 5px;
     padding: 1px 7px;
     white-space: nowrap;
+  }
+
+  .chip.selection {
+    color: var(--accent);
+    background: var(--accent-soft);
   }
 </style>

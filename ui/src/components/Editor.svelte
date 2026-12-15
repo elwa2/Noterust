@@ -27,6 +27,10 @@
   import { escapeText, htmlToMarkdown } from "../lib/htmlToMarkdown";
   import { clipboardLink, markdownLink, siteName } from "../lib/links";
   import { shortcutKey } from "../lib/keys";
+  import { TextHistory } from "../lib/editorHistory";
+  import { clearDraft, loadDraft, saveDraft } from "../lib/editorDraft";
+  import { multiDelete, multiInsert, normalizeCursors } from "../lib/multiCursor";
+  import type { MultiCursorResult } from "../lib/multiCursor";
   import { previewFrameUrl } from "../lib/preview";
   import { editorCommand } from "../lib/bus";
   import type { EditorCommand } from "../lib/bus";
@@ -60,21 +64,38 @@
   let restoreCaretOnFocus = false;
   let lastPointerAt = 0;
 
-  /** Content snapshots behind Ctrl+Z / Ctrl+Y, oldest first. */
-  let undoStack: string[] = [];
-  let redoStack: string[] = [];
-  /** The text as of the last recorded undo step. */
-  let undoMark = "";
-  /** When the last edit happened, so a burst of typing is one undo step. */
-  let lastEditAt = 0;
-  /** Insertion, deletion and other edits never merge into the same step. */
-  let lastEditKind: "insert" | "delete" | "other" = "other";
+  /** Undo/redo engine shared by both editor modes. */
+  const history = new TextHistory();
+  const EDIT_PAIRS: Record<string, string> = {
+    "(": ")",
+    "[": "]",
+    "{": "}",
+    '"': '"',
+    "'": "'",
+    "«": "»",
+    "`": "`",
+  };
+  const AUTO_MARKERS = new Set(["*", "_"]);
+  const CLOSING_KEYS = new Set([")", "]", "}", '"', "'", "»", "`"]);
 
   /** Session passwords for notes unlocked during this run. */
   let passwords: Record<number, string> = {};
 
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   let listTimer: ReturnType<typeof setTimeout> | undefined;
+  let draftTimer: ReturnType<typeof setTimeout> | undefined;
+  let liveTimer: ReturnType<typeof setTimeout> | undefined;
+  let composing = false;
+  let extraCursors: number[] = [];
+  let cursorMarks: { left: number; top: number; height: number }[] = [];
+  let cursorMirror: HTMLDivElement | null = null;
+  let findMirror: HTMLDivElement | null = null;
+  let rawFindMarks: { left: number; top: number; width: number; height: number; current: boolean }[] = [];
+  let sourcePeek = "";
+  let rawScrollLeft = 0;
+  let rawScrollTop = 0;
+  let findMarksTimer: ReturnType<typeof setTimeout> | undefined;
+  let clickPrimary: number | null = null;
 
   let findOpen = false;
   let showReplace = false;
@@ -84,10 +105,22 @@
   let caseSensitive = false;
   let findError = "";
   let matches: { start: number; end: number }[] = [];
+  let findCurrent = -1;
+  let previewRevision = 0;
 
   let slashOpen = false;
   let slashQuery = "";
   let slashPos = { top: 12, left: 24 };
+
+  let wikiOpen = false;
+  let wikiQuery = "";
+  let wikiItems: { id: number; title: string }[] = [];
+  let wikiIndex = 0;
+  let wikiPos = { top: 12, left: 24 };
+  let wikiCache: { id: number; title: string }[] | null = null;
+  let backlinksOpen = false;
+  let backlinksLoading = false;
+  let backlinks: { id: number; title: string }[] = [];
 
   let gotoOpen = false;
   let gotoValue = "";
@@ -112,6 +145,10 @@
   let previewHtml = "";
   /** True while the caret is inside the editable preview. */
   let readerEditing = false;
+  /** Hides the chrome and keeps the current line in the middle of the screen. */
+  let focusMode = false;
+  /** Plain text currently selected in the active editor pane. */
+  let selectedText = "";
   let colorOpen = false;
   /** Pasted images, loaded from disk as `data:` URLs for the preview. */
   let imageAssets: Record<string, string> = {};
@@ -170,12 +207,27 @@
 
   $: note = $activeNote;
   $: wrap = ($settings["word_wrap"] ?? "true") === "true";
+  $: fontFamilySetting = $settings["font_family"] ?? "Cairo";
+  $: fontSizeSetting = Number($settings["font_size"] ?? 16) || 16;
+  $: lineHeightSetting = $settings["line_height"] ?? "1.55";
   let directionAttr: "ltr" | "rtl" | "auto" = "auto";
   $: directionAttr =
     note?.direction === "ltr" ? "ltr" : note?.direction === "rtl" ? "rtl" : "auto";
   $: sessionPassword = note ? (passwords[note.id] ?? null) : null;
   $: lockedView = !!note && note.isLocked && !sessionPassword;
-  $: matches = computeMatches();
+  // Explicit inputs keep Svelte's reactivity in sync with the match scanner.
+  $: matches =
+    findOpen && [findText, useRegex, caseSensitive, content, preview, previewRevision, readerEl]
+      ? computeMatches()
+      : [];
+  $: {
+    findOpen;
+    matches;
+    findCurrent;
+    preview;
+    previewRevision;
+    applyFindHighlights();
+  }
   // While the preview has the caret, its DOM is the source of truth: re-rendering
   // it would throw the caret away mid-typing.
   $: if (preview && !readerEditing) previewHtml = renderMarkdown(content, imageAssets);
@@ -183,6 +235,25 @@
     previewHtml = "";
     stopColorPicker();
   }
+  $: if (preview && extraCursors.length > 0) clearExtraCursors();
+  $: if (!preview && textarea && extraCursors.length > 0) {
+    content;
+    extraCursors;
+    updateCursorMarks();
+  }
+  $: if (!preview && textarea && findOpen) {
+    content;
+    matches;
+    findCurrent;
+    wrap;
+    focusMode;
+    fontFamilySetting;
+    fontSizeSetting;
+    lineHeightSetting;
+    scheduleRawFindMarks();
+  }
+  $: if ((!findOpen || preview) && rawFindMarks.length > 0) rawFindMarks = [];
+  $: if (!preview && sourcePeek) sourcePeek = "";
   $: externalChanged = !!note && $fileChangeNotice === note.id;
   $: trashed = !!note?.deletedAt;
   $: trashDaysLeft = note?.deletedAt
@@ -239,6 +310,7 @@
         saved = await api.updateNoteContent(target.id, text);
       }
       if (saved) {
+        clearDraft(target.id);
         // Keep the tab's cached copy in sync without stealing the window title.
         tabs.update((list) => list.map((item) => (item.id === saved!.id ? saved! : item)));
         scheduleListRefresh();
@@ -251,8 +323,10 @@
   async function hydrate(current: Note) {
     unlockError = "";
     readerEditing = false;
+    sourcePeek = "";
     loadedNote = current;
     if (current.isLocked) {
+      clearDraft(current.id);
       const password = passwords[current.id];
       if (!password) {
         content = "";
@@ -276,10 +350,23 @@
       if (preview) refreshPreview();
       return;
     }
-    content = current.content;
-    saveStatus.set("saved");
-    dirty = false;
+    const savedText = current.content;
+    const draft = loadDraft(current.id);
+    const restoreDraft =
+      !!draft && draft.savedAt > current.updatedAt && draft.text !== savedText;
+    if (draft && !restoreDraft) clearDraft(current.id);
+    content = restoreDraft ? draft!.text : savedText;
+    selectedText = "";
+    saveStatus.set(restoreDraft ? "unsaved" : "saved");
+    dirty = restoreDraft;
     resetHistory();
+    if (restoreDraft) {
+      // Keep the saved note as the undo baseline behind the restored draft.
+      history.reset(savedText);
+      history.recordStep(savedText, content);
+      scheduleAutosave();
+      store.toast("تم استرجاع مسودة غير محفوظة");
+    }
     // An HTML file opens rendered; the source stays one click away.
     htmlPreview = isHtmlNote(current, content);
     if (htmlPreview) {
@@ -308,91 +395,49 @@
     saveRevision += 1;
     saveStatus.set("unsaved");
     scheduleSave();
+    scheduleDraft();
   }
 
-  /** The single inserted or removed character between two snapshots. */
-  function singleCharEdit(
-    before: string,
-    after: string,
-  ): { kind: "insert" | "delete"; char: string } | null {
-    if (after.length === before.length + 1) {
-      let index = 0;
-      while (index < before.length && before[index] === after[index]) index += 1;
-      if (before.slice(index) === after.slice(index + 1)) {
-        return { kind: "insert", char: after[index] };
+  /** Writes a local crash-recovery copy after typing settles. Locked notes
+      never get a draft so their clear text stays off browser storage. */
+  function scheduleDraft() {
+    clearTimeout(draftTimer);
+    const current = note;
+    if (!current || current.isLocked) return;
+    draftTimer = setTimeout(() => {
+      if (dirty && note?.id === current.id && !current.isLocked) {
+        saveDraft(current.id, content);
       }
-    } else if (before.length === after.length + 1) {
-      let index = 0;
-      while (index < after.length && after[index] === before[index]) index += 1;
-      if (after.slice(index) === before.slice(index + 1)) {
-        return { kind: "delete", char: before[index] };
-      }
-    }
-    return null;
+    }, 700);
   }
 
-  function pushUndo(snapshot: string) {
-    if (undoStack[undoStack.length - 1] === snapshot) return;
-    undoStack.push(snapshot);
-    if (undoStack.length > 200) undoStack.shift();
+  function flushDraft() {
+    const current = note;
+    if (current && !current.isLocked && dirty) saveDraft(current.id, content);
   }
 
   /** Remembers the text a change started from. Typing is grouped by word and
       by pauses; a paste, formatting button or deletion starts its own step. */
   function recordHistory(typing: boolean) {
-    if (content === undoMark) return;
-    const now = Date.now();
-    const change = singleCharEdit(undoMark, content);
-    const kind = change?.kind ?? "other";
-    const continuing =
-      typing &&
-      lastEditAt > 0 &&
-      now - lastEditAt < 900 &&
-      undoStack.length > 0 &&
-      change !== null &&
-      kind === lastEditKind;
-    // The first non-space character after a space or a line break begins a
-    // new word, so one Ctrl+Z removes one word instead of the whole note.
-    const newWord =
-      kind === "insert" &&
-      change !== null &&
-      !/[\s\u00A0]/.test(change.char) &&
-      /[\s\u00A0]$/.test(undoMark);
-    if (!continuing || newWord) pushUndo(undoMark);
-    undoMark = content;
-    lastEditAt = now;
-    lastEditKind = kind;
-    redoStack = [];
+    history.record(content, typing);
   }
 
-  /** Remembers one undo step that returns to `before`. An edit written in
-      several passes (a placeholder goes in, then the real text replaces it)
-      would otherwise leave the half-finished text on the undo stack. */
+  /** Remembers one explicit undo step that returns to `before`. */
   function recordHistoryFrom(before: string) {
-    if (before === content) return;
-    pushUndo(before);
-    undoMark = content;
-    lastEditAt = Date.now();
-    lastEditKind = "other";
-    redoStack = [];
+    history.recordStep(before, content);
   }
 
   /** A newly loaded note starts with a clean history. */
   function resetHistory() {
-    undoStack = [];
-    redoStack = [];
-    undoMark = content;
-    lastEditAt = 0;
-    lastEditKind = "other";
+    clearExtraCursors();
+    history.reset(content);
   }
 
   /** Puts one history snapshot back and keeps the shown editor in sync. */
   function applyHistory(text: string) {
+    clearExtraCursors();
     content = text;
     void restoreHistoryImages(text);
-    undoMark = text;
-    lastEditAt = 0;
-    lastEditKind = "other";
     scheduleAutosave();
     if (preview) {
       refreshPreview();
@@ -446,17 +491,15 @@
 
   function undoEdit() {
     if (!note || trashed || lockedView) return;
-    const previous = undoStack.pop();
+    const previous = history.undo(content);
     if (previous === undefined) return;
-    redoStack.push(content);
     applyHistory(previous);
   }
 
   function redoEdit() {
     if (!note || trashed || lockedView) return;
-    const next = redoStack.pop();
+    const next = history.redo(content);
     if (next === undefined) return;
-    undoStack.push(content);
     applyHistory(next);
   }
 
@@ -531,6 +574,7 @@
       if (sameNote) {
         loadedKey = `${updated.id}:${passwords[updated.id] ?? ""}`;
         dirty = false;
+        clearDraft(current.id);
         lastSavedAt.set(Date.now());
         saveStatus.set("saved");
       }
@@ -792,10 +836,21 @@
   function wrapSelection(prefix: string, suffix = prefix) {
     const element = textarea;
     if (!element) {
-      // Formatting from the toolbar works in the preview too: the Markdown
-      // markers are typed around the selected text and the note re-renders.
-      const selected = window.getSelection()?.toString() ?? "";
-      typeIntoReader(`${prefix}${selected}${suffix}`);
+      // Formatting in the preview wraps a selected range through Markdown and
+      // re-renders it, so markers are not saved as escaped literal text.
+      const selection = window.getSelection();
+      const selected = selection?.toString() ?? "";
+      if (
+        selected.trim() !== "" &&
+        readerEl &&
+        selection &&
+        selection.anchorNode &&
+        readerEl.contains(selection.anchorNode)
+      ) {
+        insertMarkdownInReader(`${prefix}${selected}${suffix}`);
+      } else {
+        typeIntoReader(`${prefix}${suffix}`);
+      }
       return;
     }
     const start = element.selectionStart ?? 0;
@@ -1265,12 +1320,62 @@
     element.scrollTop = Math.max(0, (line - 3) * lineHeight);
   }
 
+  interface ReaderTextMap {
+    text: string;
+    spans: { node: Text; start: number; end: number }[];
+  }
+
+  /** Visible preview text plus the DOM text node behind each offset. */
+  function readerTextMap(root: HTMLElement | null): ReaderTextMap {
+    const map: ReaderTextMap = { text: "", spans: [] };
+    if (!root) return map;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = (node as Text).parentElement;
+        if (parent?.closest(".md-fold, .md-check")) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let node = walker.nextNode() as Text | null;
+    let position = 0;
+    const parts: string[] = [];
+    while (node) {
+      const start = position;
+      parts.push(node.data);
+      position += node.data.length;
+      map.spans.push({ node, start, end: position });
+      node = walker.nextNode() as Text | null;
+    }
+    map.text = parts.join("");
+    return map;
+  }
+
+  function previewRangeFromMap(map: ReaderTextMap, start: number, end: number): Range | null {
+    if (map.spans.length === 0) return null;
+    const pick = (position: number): { node: Text; offset: number } => {
+      for (const span of map.spans) {
+        if (position <= span.end) {
+          return { node: span.node, offset: Math.max(0, position - span.start) };
+        }
+      }
+      const last = map.spans[map.spans.length - 1];
+      return { node: last.node, offset: last.node.length };
+    };
+    const from = pick(Math.max(0, start));
+    const to = pick(Math.max(start, end));
+    const range = document.createRange();
+    range.setStart(from.node, Math.min(from.offset, from.node.length));
+    range.setEnd(to.node, Math.min(to.offset, to.node.length));
+    return range;
+  }
+
   function computeMatches(): { start: number; end: number }[] {
     const query = findText;
     if (!query) {
       findError = "";
       return [];
     }
+    const source = preview ? readerTextMap(readerEl).text : content;
     const flags = caseSensitive ? "g" : "gi";
     try {
       if (useRegex) {
@@ -1278,7 +1383,7 @@
         const output: { start: number; end: number }[] = [];
         let match: RegExpExecArray | null;
         let guard = 0;
-        while ((match = pattern.exec(content)) !== null && guard < 5000) {
+        while ((match = pattern.exec(source)) !== null && guard < 5000) {
           guard += 1;
           if (match[0].length === 0) {
             pattern.lastIndex += 1;
@@ -1289,7 +1394,7 @@
         findError = "";
         return output;
       }
-      const haystack = caseSensitive ? content : content.toLowerCase();
+      const haystack = caseSensitive ? source : source.toLowerCase();
       const needle = caseSensitive ? query : query.toLowerCase();
       const output: { start: number; end: number }[] = [];
       let from = 0;
@@ -1307,28 +1412,150 @@
     }
   }
 
+  function clearFindHighlights() {
+    const registry = (globalThis.CSS as unknown as { highlights?: Map<string, unknown> } | undefined)
+      ?.highlights;
+    if (!registry) return;
+    registry.delete("noterust-find");
+    registry.delete("noterust-find-current");
+  }
+
+  /** Highlights every match in the rendered preview without touching its DOM. */
+  function applyFindHighlights() {
+    const registry = (globalThis.CSS as unknown as { highlights?: Map<string, unknown> } | undefined)
+      ?.highlights;
+    const HighlightCtor = (globalThis as unknown as { Highlight?: new (...ranges: Range[]) => unknown })
+      .Highlight;
+    clearFindHighlights();
+    if (!registry || !HighlightCtor || !findOpen || !preview || !readerEl || matches.length === 0) {
+      return;
+    }
+    const map = readerTextMap(readerEl);
+    const ranges: Range[] = [];
+    const currentRanges: Range[] = [];
+    matches.forEach((hit, index) => {
+      const range = previewRangeFromMap(map, hit.start, hit.end);
+      if (!range) return;
+      if (index === findCurrent) currentRanges.push(range);
+      else ranges.push(range);
+    });
+    try {
+      if (ranges.length > 0) registry.set("noterust-find", new HighlightCtor(...ranges));
+      if (currentRanges.length > 0) {
+        registry.set("noterust-find-current", new HighlightCtor(...currentRanges));
+      }
+    } catch {
+      /* older webviews have no custom highlight support */
+    }
+  }
+
+  function selectPreviewMatch(index: number) {
+    const hit = matches[index];
+    if (!hit || !readerEl) return;
+    const range = previewRangeFromMap(readerTextMap(readerEl), hit.start, hit.end);
+    if (!range) return;
+    readerEl.focus({ preventScroll: true });
+    const selection = window.getSelection();
+    if (!selection) return;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    savedRange = range.cloneRange();
+    readerEditing = true;
+    const anchor = range.startContainer;
+    const element =
+      anchor.nodeType === Node.ELEMENT_NODE
+        ? (anchor as HTMLElement)
+        : anchor.parentElement;
+    element?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+
   function findNext(backwards = false) {
     if (matches.length === 0) return;
+    if (preview) {
+      const step = backwards ? -1 : 1;
+      const valid = findCurrent >= 0 && findCurrent < matches.length;
+      const from = valid ? findCurrent : backwards ? 0 : -1;
+      findCurrent = ((from + step) % matches.length + matches.length) % matches.length;
+      selectPreviewMatch(findCurrent);
+      applyFindHighlights();
+      return;
+    }
     const position = textarea?.selectionStart ?? 0;
-    const hit = backwards
-      ? [...matches].reverse().find((item) => item.end < position) ?? matches[matches.length - 1]
-      : matches.find((item) => item.start > position) ?? matches[0];
+    let index = backwards
+      ? matches.findIndex((item) => item.end < position)
+      : matches.findIndex((item) => item.start > position);
+    if (backwards && index === -1) index = matches.length - 1;
+    if (!backwards && index === -1) index = 0;
+    const hit = matches[index];
+    findCurrent = index;
     selectRange(hit.start, hit.end);
   }
 
-  function replacementFor(hit: { start: number; end: number }): string {
+  function replacementForMatch(matched: string): string {
     if (!useRegex) return replaceText;
     try {
-      return content
-        .slice(hit.start, hit.end)
-        .replace(new RegExp(findText, caseSensitive ? "" : "i"), replaceText);
+      return matched.replace(new RegExp(findText, caseSensitive ? "" : "i"), replaceText);
     } catch {
       return replaceText;
     }
   }
 
+  function replacementFor(hit: { start: number; end: number }): string {
+    return replacementForMatch(content.slice(hit.start, hit.end));
+  }
+
+  function replacePreviewRange(range: Range, replacement: string): Text {
+    range.deleteContents();
+    const text = document.createTextNode(replacement);
+    range.insertNode(text);
+    return text;
+  }
+
   function replaceOne() {
     if (matches.length === 0) return;
+    if (preview) {
+      const root = readerEl;
+      if (!root) return;
+      const map = readerTextMap(root);
+      let index = findCurrent >= 0 && findCurrent < matches.length ? findCurrent : -1;
+      if (index === -1) {
+        let position = 0;
+        const selection = window.getSelection();
+        if (selection && selection.rangeCount > 0) {
+          const range = selection.getRangeAt(0);
+          if (root.contains(range.commonAncestorContainer)) {
+            const offsets = textOffsets(root);
+            const value = boundaryOffset(range, offsets, true);
+            if (value !== Number.MAX_SAFE_INTEGER) position = value;
+          }
+        }
+        const found = matches.findIndex((item) => item.start >= position);
+        index = found === -1 ? 0 : found;
+      }
+      const hit = matches[index];
+      const range = previewRangeFromMap(map, hit.start, hit.end);
+      if (!range) return;
+      const before = content;
+      const replacement = replacementForMatch(map.text.slice(hit.start, hit.end));
+      const text = replacePreviewRange(range, replacement);
+      const selection = window.getSelection();
+      if (selection) {
+        const caret = document.createRange();
+        caret.setStart(text, replacement.length);
+        caret.collapse(true);
+        selection.removeAllRanges();
+        selection.addRange(caret);
+        savedRange = caret.cloneRange();
+      }
+      root.normalize();
+      content = htmlToMarkdown(root);
+      recordHistoryFrom(before);
+      scheduleAutosave();
+      refreshPreview();
+      findCurrent = -1;
+      store.toast("تم الاستبدال");
+      return;
+    }
     const element = textarea;
     const position = element?.selectionStart ?? 0;
     const hit =
@@ -1343,6 +1570,26 @@
 
   function replaceAll() {
     if (matches.length === 0) return;
+    if (preview) {
+      const root = readerEl;
+      if (!root) return;
+      const map = readerTextMap(root);
+      const before = content;
+      for (let index = matches.length - 1; index >= 0; index -= 1) {
+        const hit = matches[index];
+        const range = previewRangeFromMap(map, hit.start, hit.end);
+        if (!range) continue;
+        replacePreviewRange(range, replacementForMatch(map.text.slice(hit.start, hit.end)));
+      }
+      root.normalize();
+      content = htmlToMarkdown(root);
+      recordHistoryFrom(before);
+      scheduleAutosave();
+      refreshPreview();
+      findCurrent = -1;
+      store.toast("تم الاستبدال");
+      return;
+    }
     let result = "";
     let last = 0;
     for (const hit of matches) {
@@ -1384,8 +1631,97 @@
       const top = Math.max(8, Math.min(lineIndex * lineHeight - element.scrollTop - 4, element.clientHeight - 320));
       slashPos = { top, left: 26 };
       slashOpen = true;
+      wikiOpen = false;
     } else {
       slashOpen = false;
+    }
+  }
+
+  async function loadWikiTitles() {
+    try {
+      const list = await api.listNotes({
+        folderId: null,
+        trash: false,
+        sort: "title",
+        limit: 1000,
+      });
+      wikiCache = list
+        .filter((item) => item.title.trim() !== "" && item.id !== (note?.id ?? -1))
+        .map((item) => ({ id: item.id, title: item.title.trim() }));
+    } catch {
+      wikiCache = [];
+    }
+    if (wikiOpen) updateWiki();
+  }
+
+  /** Detects an unfinished [[note]] query at the caret. */
+  function updateWiki() {
+    const element = textarea;
+    if (!element) {
+      wikiOpen = false;
+      return;
+    }
+    const position = element.selectionStart ?? 0;
+    if (position !== (element.selectionEnd ?? position)) {
+      wikiOpen = false;
+      return;
+    }
+    const before = content.slice(0, position);
+    const match = /\[\[([^\]\n]*)$/.exec(before);
+    if (!match) {
+      wikiOpen = false;
+      return;
+    }
+    wikiQuery = match[1];
+    slashOpen = false;
+    if (!wikiCache) void loadWikiTitles();
+    const needle = wikiQuery.trim().toLowerCase();
+    wikiItems = (wikiCache ?? [])
+      .filter((item) => item.title.toLowerCase().includes(needle))
+      .slice(0, 8);
+    if (wikiIndex >= wikiItems.length) wikiIndex = 0;
+    const lineIndex = before.split("\n").length - 1;
+    const lineHeight = parseFloat(getComputedStyle(element).lineHeight) || 26;
+    const top = Math.max(
+      8,
+      Math.min(lineIndex * lineHeight - element.scrollTop + lineHeight + 4, element.clientHeight - 220),
+    );
+    wikiPos = { top, left: 26 };
+    wikiOpen = true;
+  }
+
+  function chooseWiki(title: string) {
+    const element = textarea;
+    if (!element) return;
+    const position = element.selectionStart ?? 0;
+    const before = content.slice(0, position);
+    const match = /\[\[([^\]\n]*)$/.exec(before);
+    if (!match) {
+      wikiOpen = false;
+      return;
+    }
+    const start = position - match[0].length;
+    const insertion = `[[${title}]]`;
+    wikiOpen = false;
+    applyTextareaEdit(start, position, insertion, start + insertion.length);
+  }
+
+  async function openBacklinks() {
+    const current = note;
+    if (!current) return;
+    backlinksOpen = true;
+    backlinksLoading = true;
+    backlinks = [];
+    try {
+      const title = current.title.trim();
+      const hits = title ? await api.searchNotes(`[[${title}`, null) : [];
+      backlinks = hits
+        .filter((hit) => hit.id !== current.id)
+        .map((hit) => ({ id: hit.id, title: hit.title || "بدون عنوان" }));
+    } catch {
+      backlinks = [];
+    } finally {
+      backlinksLoading = false;
     }
   }
 
@@ -1406,17 +1742,329 @@
     });
   }
 
+  /** Replaces a raw-editor range and puts the caret where the caller wants. */
+  function commitTextareaContent(
+    nextContent: string,
+    selectionStart: number,
+    selectionEnd = selectionStart,
+  ) {
+    const element = textarea;
+    if (!element) return;
+    content = nextContent;
+    markDirty();
+    updateSlash();
+    rememberCaret();
+    const max = content.length;
+    const start = Math.min(Math.max(selectionStart, 0), max);
+    const end = Math.min(Math.max(selectionEnd, start), max);
+    void tick().then(() => {
+      if (!textarea) return;
+      textarea.focus();
+      textarea.setSelectionRange(start, end);
+    });
+  }
+
+  function applyTextareaEdit(
+    start: number,
+    end: number,
+    text: string,
+    selectionStart: number,
+    selectionEnd = selectionStart,
+  ) {
+    commitTextareaContent(
+      content.slice(0, start) + text + content.slice(end),
+      selectionStart,
+      selectionEnd,
+    );
+  }
+
+  /** Enter continues lists, checklists and numbered lists; an empty item exits. */
+  function handleSmartEnter(event: KeyboardEvent): boolean {
+    const element = textarea;
+    if (!element || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return false;
+    if (element.selectionStart !== element.selectionEnd) return false;
+    const position = element.selectionStart ?? 0;
+    const lineStart = content.lastIndexOf("\n", position - 1) + 1;
+    const lineEndIndex = content.indexOf("\n", position);
+    const lineEnd = lineEndIndex === -1 ? content.length : lineEndIndex;
+    if (position !== lineEnd) return false;
+    const line = content.slice(lineStart, lineEnd);
+    const match = /^(\s*)([-*+]|\d+[.)])(\s+)(\[[ xX]\]\s+)?(.*)$/.exec(line);
+    if (!match) return false;
+    const [, indent, marker, gap, task, itemText] = match;
+    if (itemText.trim() === "") {
+      event.preventDefault();
+      applyTextareaEdit(lineStart, lineEnd, indent, lineStart + indent.length);
+      return true;
+    }
+    let nextMarker = marker;
+    if (/^\d/.test(marker)) {
+      const number = parseInt(marker, 10) + 1;
+      const suffix = marker.endsWith(")") ? ")" : ".";
+      nextMarker = `${number}${suffix}`;
+    }
+    const nextTask = task ? "[ ] " : "";
+    event.preventDefault();
+    const insertion = `\n${indent}${nextMarker}${gap}${nextTask}`;
+    applyTextareaEdit(position, position, insertion, position + insertion.length);
+    return true;
+  }
+
+  /** Tab / Shift+Tab indent and outdent selected lines or list items. */
+  function handleIndent(event: KeyboardEvent): boolean {
+    const element = textarea;
+    if (!element) return false;
+    const start = element.selectionStart ?? 0;
+    const end = element.selectionEnd ?? start;
+    const outdent = event.shiftKey;
+    const lineStart = content.lastIndexOf("\n", start - 1) + 1;
+    const scanEnd = end > start && content[end - 1] === "\n" ? end - 1 : end;
+    const lineEndIndex = content.indexOf("\n", scanEnd);
+    const lineEnd = lineEndIndex === -1 ? content.length : lineEndIndex;
+    const block = content.slice(lineStart, lineEnd);
+    const lines = block.split("\n");
+    const listLine = /^\s*(?:[-*+]|\d+[.)])\s+/.test(lines[0] ?? "");
+    if (!outdent && start === end && !listLine) {
+      applyTextareaEdit(start, end, "  ", start + 2);
+      return true;
+    }
+    const updated = lines.map((line) => {
+      if (outdent) return line.replace(/^ {1,2}/, "");
+      return line.length > 0 ? `  ${line}` : line;
+    });
+    const replacement = updated.join("\n");
+    if (replacement === block) return true;
+    const firstDelta = updated[0].length - lines[0].length;
+    const totalDelta = replacement.length - block.length;
+    const nextStart = Math.max(lineStart, start + firstDelta);
+    const nextEnd = Math.max(nextStart, end + totalDelta);
+    applyTextareaEdit(lineStart, lineEnd, replacement, nextStart, nextEnd);
+    return true;
+  }
+
+  /** Typing paired brackets/quotes closes them, skips over closers and wraps
+      the selected text. Markdown star/underscore markers avoid list starts. */
+  function handleAutoPair(event: KeyboardEvent): boolean {
+    const element = textarea;
+    if (!element || event.ctrlKey || event.metaKey || event.altKey) return false;
+    const start = element.selectionStart ?? 0;
+    const end = element.selectionEnd ?? start;
+    const key = event.key;
+    if (key === "Backspace" && start === end && start > 0) {
+      const previous = content[start - 1];
+      const next = content[start] ?? "";
+      if (
+        EDIT_PAIRS[previous] === next ||
+        (previous === next && (previous === "*" || previous === "_" || previous === "`"))
+      ) {
+        event.preventDefault();
+        applyTextareaEdit(start - 1, start + 1, "", start - 1);
+        return true;
+      }
+      return false;
+    }
+    if (key.length !== 1) return false;
+    if (start === end && CLOSING_KEYS.has(key) && content[start] === key) {
+      const symmetric = key === '"' || key === "'" || key === "`";
+      if (!symmetric || content[start - 1] === key) {
+        event.preventDefault();
+        void tick().then(() => {
+          if (!textarea) return;
+          textarea.focus();
+          textarea.setSelectionRange(start + 1, start + 1);
+        });
+        return true;
+      }
+    }
+    if (
+      start === end &&
+      (key === "*" || key === "_" || key === "`") &&
+      content[start] === key &&
+      content[start - 1] === key
+    ) {
+      event.preventDefault();
+      void tick().then(() => {
+        if (!textarea) return;
+        textarea.focus();
+        textarea.setSelectionRange(start + 1, start + 1);
+      });
+      return true;
+    }
+    let close = EDIT_PAIRS[key];
+    if (!close && AUTO_MARKERS.has(key)) {
+      const before = content.slice(0, start);
+      const linePrefix = before.slice(before.lastIndexOf("\n") + 1);
+      if (linePrefix.trim() === "" || /\s$/.test(before)) return false;
+      close = key;
+    }
+    if (!close) return false;
+    if (start !== end) {
+      const selected = content.slice(start, end);
+      event.preventDefault();
+      applyTextareaEdit(start, end, `${key}${selected}${close}`, start + 1, start + 1 + selected.length);
+      return true;
+    }
+    event.preventDefault();
+    applyTextareaEdit(start, end, `${key}${close}`, start + 1);
+    return true;
+  }
+
+  /** Alt+Up/Down moves the current line(s); Shift+Alt+Down duplicates them. */
+  function handleMoveLine(event: KeyboardEvent): boolean {
+    if (!event.altKey || event.ctrlKey || event.metaKey) return false;
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return false;
+    const element = textarea;
+    if (!element) return false;
+    event.preventDefault();
+    const start = element.selectionStart ?? 0;
+    const end = element.selectionEnd ?? start;
+    const effectiveEnd = end > start && content[end - 1] === "\n" ? end - 1 : end;
+    const lines = content.split("\n");
+    const lineStarts = [0];
+    for (let index = 0; index < content.length; index += 1) {
+      if (content[index] === "\n") lineStarts.push(index + 1);
+    }
+    const startLine = content.slice(0, start).split("\n").length - 1;
+    const endLine = content.slice(0, effectiveEnd).split("\n").length - 1;
+    const block = lines.slice(startLine, endLine + 1);
+    const blockText = block.join("\n");
+    const columnStart = start - lineStarts[startLine];
+    const columnEnd = effectiveEnd - lineStarts[endLine];
+    if (event.shiftKey) {
+      lines.splice(endLine + 1, 0, ...block);
+      const newContent = lines.join("\n");
+      const newStarts = [0];
+      for (let index = 0; index < newContent.length; index += 1) {
+        if (newContent[index] === "\n") newStarts.push(index + 1);
+      }
+      const targetStart = newStarts[endLine + 1] ?? newContent.length;
+      const nextStart = start === end ? targetStart + columnStart : targetStart;
+      const nextEnd = start === end ? nextStart : targetStart + blockText.length;
+      commitTextareaContent(newContent, nextStart, nextEnd);
+      return true;
+    }
+    const direction = event.key === "ArrowUp" ? -1 : 1;
+    if (direction === -1 && startLine === 0) return true;
+    if (direction === 1 && endLine >= lines.length - 1) return true;
+    lines.splice(startLine, block.length);
+    const targetLine = direction === -1 ? startLine - 1 : startLine + 1;
+    lines.splice(targetLine, 0, ...block);
+    const newContent = lines.join("\n");
+    const newStarts = [0];
+    for (let index = 0; index < newContent.length; index += 1) {
+      if (newContent[index] === "\n") newStarts.push(index + 1);
+    }
+    const targetStart = newStarts[targetLine] ?? newContent.length;
+    const nextStart = start === end ? targetStart + columnStart : targetStart;
+    const nextEnd = start === end ? nextStart : targetStart + (endLine > startLine ? blockText.length : blockText.length);
+    commitTextareaContent(newContent, nextStart, nextEnd);
+    return true;
+  }
+
+  /** Ctrl+B / Ctrl+I / Ctrl+K / Ctrl+Shift+X formatting shortcuts. */
+  function handleFormatShortcut(event: KeyboardEvent): boolean {
+    const ctrl = event.ctrlKey || event.metaKey;
+    if (!ctrl || event.altKey) return false;
+    const key = shortcutKey(event);
+    if (!event.shiftKey && key === "b") {
+      event.preventDefault();
+      wrapSelection("**");
+      return true;
+    }
+    if (!event.shiftKey && key === "i") {
+      event.preventDefault();
+      wrapSelection("*");
+      return true;
+    }
+    if (!event.shiftKey && key === "k") {
+      event.preventDefault();
+      insertLink();
+      return true;
+    }
+    if (event.shiftKey && key === "x") {
+      event.preventDefault();
+      toggleCheckbox();
+      return true;
+    }
+    return false;
+  }
+
+  /** Turns the selected lines into checklist items or ticks them on/off. */
+  function toggleCheckbox() {
+    const element = textarea;
+    if (!element) {
+      insertLinePrefix("- [ ] ");
+      return;
+    }
+    const start = element.selectionStart ?? 0;
+    const end = element.selectionEnd ?? start;
+    const effectiveEnd = end > start && content[end - 1] === "\n" ? end - 1 : end;
+    const lines = content.split("\n");
+    const lineStarts = [0];
+    for (let index = 0; index < content.length; index += 1) {
+      if (content[index] === "\n") lineStarts.push(index + 1);
+    }
+    const startLine = content.slice(0, start).split("\n").length - 1;
+    const endLine = content.slice(0, effectiveEnd).split("\n").length - 1;
+    const block = lines.slice(startLine, endLine + 1);
+    const updated = block.map((line) => {
+      if (/^\s*- \[[xX]\]\s+/.test(line)) return line.replace(/^(\s*)- \[[xX]\]\s+/, "$1- [ ] ");
+      if (/^\s*- \[ \]\s+/.test(line)) return line.replace(/^(\s*)- \[ \]\s+/, "$1- [x] ");
+      const match = /^(\s*)(.*)$/.exec(line);
+      return `${match?.[1] ?? ""}- [ ] ${match?.[2] ?? line}`;
+    });
+    const replacement = updated.join("\n");
+    const blockStart = lineStarts[startLine];
+    const blockEnd = blockStart + block.join("\n").length;
+    const firstDelta = updated[0].length - block[0].length;
+    const totalDelta = replacement.length - block.join("\n").length;
+    const nextStart = Math.max(0, start + firstDelta);
+    const nextEnd = Math.max(nextStart, end + totalDelta);
+    commitTextareaContent(
+      content.slice(0, blockStart) + replacement + content.slice(blockEnd),
+      start === end ? nextStart : nextStart,
+      start === end ? nextStart : nextEnd,
+    );
+  }
+
   function onTextareaKeydown(event: KeyboardEvent) {
     if (handleHistoryKeys(event)) return;
+    if (handleMultiCursorKey(event)) return;
+    if (wikiOpen && ["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(event.key)) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        if (wikiItems.length > 0) wikiIndex = (wikiIndex + 1) % wikiItems.length;
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        if (wikiItems.length > 0) wikiIndex = (wikiIndex - 1 + wikiItems.length) % wikiItems.length;
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        wikiOpen = false;
+        return;
+      }
+      event.preventDefault();
+      const picked = wikiItems[wikiIndex];
+      if (picked) chooseWiki(picked.title);
+      else wikiOpen = false;
+      return;
+    }
     if (slashOpen && ["ArrowDown", "ArrowUp", "Enter", "Escape"].includes(event.key)) {
       // Handled by SlashMenu's window listener.
       return;
     }
+    if (handleFormatShortcut(event)) return;
+    if (handleMoveLine(event)) return;
+    if (event.key === "Enter" && handleSmartEnter(event)) return;
     if (event.key === "Tab") {
       event.preventDefault();
-      insertText("  ", 2);
+      handleIndent(event);
       return;
     }
+    if (handleAutoPair(event)) return;
     if (event.key === "Escape" && findOpen) {
       findOpen = false;
     }
@@ -1424,10 +2072,13 @@
 
   function onTextareaInput(event: Event) {
     if (trashed) return;
+    clearExtraCursors();
     content = (event.currentTarget as HTMLTextAreaElement).value;
     markDirty(true);
     updateSlash();
+    updateWiki();
     rememberCaret();
+    centerCaretInFocus();
   }
 
   /** Typing in the rendered preview writes Markdown back into the note. */
@@ -1436,6 +2087,92 @@
     readerEditing = true;
     content = htmlToMarkdown(readerEl);
     markDirty(true);
+    centerCaretInFocus();
+    scheduleLivePreview();
+  }
+
+  /** True when the note has Markdown that renders differently from its source. */
+  function hasLiveMarkdown(text: string): boolean {
+    return /(^|\n)\s*(#{1,6}\s|[-*+]\s+|\d+[.)]\s+|>\s|```)|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|`[^`\n]+`/.test(
+      text,
+    );
+  }
+
+  /** Sets a selection inside the preview from plain-text character offsets. */
+  function restoreReaderPlainSelection(root: HTMLElement, start: number, end: number) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let total = 0;
+    let node = walker.nextNode() as Text | null;
+    while (node) {
+      total += node.length;
+      node = walker.nextNode() as Text | null;
+    }
+    const clampedStart = Math.min(Math.max(start, 0), total);
+    const clampedEnd = Math.min(Math.max(end, clampedStart), total);
+    let startNode: Text | null = null;
+    let endNode: Text | null = null;
+    let startOffset = 0;
+    let endOffset = 0;
+    let position = 0;
+    walker.currentNode = root;
+    node = walker.nextNode() as Text | null;
+    while (node) {
+      const nextPosition = position + node.length;
+      if (!startNode && clampedStart <= nextPosition) {
+        startNode = node;
+        startOffset = clampedStart - position;
+      }
+      if (clampedEnd <= nextPosition) {
+        endNode = node;
+        endOffset = clampedEnd - position;
+        break;
+      }
+      position = nextPosition;
+      node = walker.nextNode() as Text | null;
+    }
+    root.focus({ preventScroll: true });
+    const selection = window.getSelection();
+    if (!selection) return;
+    const range = document.createRange();
+    if (startNode && endNode) {
+      range.setStart(startNode, startOffset);
+      range.setEnd(endNode, endOffset);
+    } else {
+      range.selectNodeContents(root);
+      range.collapse(false);
+    }
+    selection.removeAllRanges();
+    selection.addRange(range);
+    savedRange = range.cloneRange();
+  }
+
+  /** Re-renders formatted Markdown after the user pauses in the preview,
+      keeping the caret at the same visible text position. */
+  function scheduleLivePreview() {
+    clearTimeout(liveTimer);
+    if (!preview || composing || !readerEditing) return;
+    liveTimer = setTimeout(() => {
+      if (!preview || composing || !readerEditing || !readerEl) return;
+      if (!hasLiveMarkdown(content)) return;
+      const selection = window.getSelection();
+      if (!selection || selection.rangeCount === 0) return;
+      const range = selection.getRangeAt(0);
+      if (!readerEl.contains(range.commonAncestorContainer)) return;
+      const offsets = textOffsets(readerEl);
+      const start = boundaryOffset(range, offsets, true);
+      const end = boundaryOffset(range, offsets, false);
+      if (start === Number.MAX_SAFE_INTEGER) return;
+      const html = renderMarkdown(content, imageAssets);
+      if (html === previewHtml && readerEl.innerHTML === html) return;
+      refreshPreview();
+      const safeEnd = Math.min(end, Number.MAX_SAFE_INTEGER);
+      void tick().then(() => {
+        if (!preview || !readerEl) return;
+        restoreReaderPlainSelection(readerEl, start, safeEnd);
+        readerEditing = true;
+        layoutImages();
+      });
+    }, 550);
   }
 
   /** Saves a clipboard image and links it in the note. */
@@ -1528,10 +2265,56 @@
     const root = readerEl;
     if (!root) return;
     const selection = window.getSelection();
-    if (!selection || selection.rangeCount === 0) return;
+    if (!selection || selection.rangeCount === 0) {
+      selectedText = "";
+      if (preview) sourcePeek = "";
+      return;
+    }
     const range = selection.getRangeAt(0);
-    if (!root.contains(range.commonAncestorContainer)) return;
+    if (!root.contains(range.commonAncestorContainer)) {
+      if (preview) sourcePeek = "";
+      return;
+    }
     savedRange = range.cloneRange();
+    if (preview) {
+      selectedText = range.collapsed ? "" : selection.toString();
+      if (range.collapsed && !trashed && !lockedView) {
+        const node = range.startContainer;
+        const element =
+          node.nodeType === Node.ELEMENT_NODE
+            ? (node as HTMLElement)
+            : node.parentElement;
+        const block = element?.closest<HTMLElement>("h1,h2,h3,h4,h5,h6,p,li,blockquote,pre");
+        if (block && root.contains(block) && !element?.closest("table")) {
+          const source = markdownForBlock(block);
+          sourcePeek = source && source !== (block.textContent ?? "").trim() ? source : "";
+        } else {
+          sourcePeek = "";
+        }
+      } else {
+        sourcePeek = "";
+      }
+      if (focusMode) centerCaretInFocus();
+    }
+  }
+
+  /** Markdown source of one rendered block, for the current-line peek. */
+  function markdownForBlock(block: HTMLElement): string {
+    if (!readerEl || block.closest("table")) return "";
+    const temp = document.createElement("div");
+    const clone = block.cloneNode(true) as HTMLElement;
+    if (block.tagName === "LI") {
+      const list = document.createElement(block.parentElement?.tagName === "OL" ? "ol" : "ul");
+      list.appendChild(clone);
+      temp.appendChild(list);
+    } else if (block.tagName === "P" && block.parentElement?.tagName === "BLOCKQUOTE") {
+      const quote = document.createElement("blockquote");
+      quote.appendChild(clone);
+      temp.appendChild(quote);
+    } else {
+      temp.appendChild(clone);
+    }
+    return htmlToMarkdown(temp).trim();
   }
 
   /**
@@ -1681,6 +2464,300 @@
       scrollTop: textarea.scrollTop,
       value: textarea.value,
     };
+    selectedText =
+      textarea.selectionStart !== textarea.selectionEnd
+        ? textarea.value.slice(textarea.selectionStart, textarea.selectionEnd)
+        : "";
+  }
+
+  function onTextareaCaret() {
+    rememberCaret();
+    centerCaretInFocus();
+    if (wikiOpen) updateWiki();
+    if (extraCursors.length > 0) updateCursorMarks();
+  }
+
+  function clearExtraCursors() {
+    if (extraCursors.length === 0 && cursorMarks.length === 0) return;
+    extraCursors = [];
+    cursorMarks = [];
+  }
+
+  /** Copies textarea typography and wrapping into a hidden measuring div. */
+  function styleTextMirror(element: HTMLTextAreaElement, mirror: HTMLDivElement) {
+    const style = getComputedStyle(element);
+    mirror.style.cssText =
+      "position:fixed;top:0;left:-9999px;visibility:hidden;pointer-events:none;margin:0;" +
+      "overflow:hidden;white-space:pre-wrap;overflow-wrap:break-word;border-style:solid;";
+    mirror.style.boxSizing = style.boxSizing;
+    mirror.style.width = `${element.clientWidth}px`;
+    mirror.style.padding = style.padding;
+    mirror.style.borderWidth = style.borderWidth;
+    mirror.style.borderColor = "transparent";
+    mirror.style.fontFamily = style.fontFamily;
+    mirror.style.fontSize = style.fontSize;
+    mirror.style.fontWeight = style.fontWeight;
+    mirror.style.fontStyle = style.fontStyle;
+    mirror.style.fontVariant = style.fontVariant;
+    mirror.style.fontKerning = style.fontKerning;
+    mirror.style.lineHeight = style.lineHeight;
+    mirror.style.letterSpacing = style.letterSpacing;
+    mirror.style.wordSpacing = style.wordSpacing;
+    mirror.style.tabSize = style.tabSize;
+    mirror.style.whiteSpace = element.wrap === "off" ? "pre" : style.whiteSpace;
+    mirror.style.overflowWrap = style.overflowWrap || "break-word";
+    mirror.style.wordBreak = style.wordBreak;
+    mirror.style.direction = style.direction;
+    mirror.style.textAlign = style.textAlign;
+    mirror.style.textIndent = style.textIndent;
+    mirror.style.unicodeBidi = style.unicodeBidi;
+  }
+
+  function scheduleRawFindMarks() {
+    clearTimeout(findMarksTimer);
+    findMarksTimer = setTimeout(() => {
+      if (!preview && textarea && findOpen) measureRawFindMarks();
+    }, 60);
+  }
+
+  /** Computes content-space boxes for search matches behind the raw textarea. */
+  function measureRawFindMarks() {
+    const element = textarea;
+    if (!element || preview || !findOpen || matches.length === 0) {
+      rawFindMarks = [];
+      return;
+    }
+    if (!findMirror) {
+      const mirror = document.createElement("div");
+      mirror.setAttribute("aria-hidden", "true");
+      document.body.appendChild(mirror);
+      findMirror = mirror;
+    }
+    const mirror = findMirror;
+    styleTextMirror(element, mirror);
+    mirror.textContent = content;
+    const textNode = mirror.firstChild as Text | null;
+    if (!textNode) {
+      rawFindMarks = [];
+      return;
+    }
+    const box = element.getBoundingClientRect();
+    const parentBox = element.parentElement?.getBoundingClientRect() ?? box;
+    const mirrorBox = mirror.getBoundingClientRect();
+    const range = document.createRange();
+    const marks: typeof rawFindMarks = [];
+    const limit = Math.min(matches.length, 300);
+    let totalRects = 0;
+    for (let index = 0; index < limit; index += 1) {
+      const hit = matches[index];
+      range.setStart(textNode, Math.min(Math.max(hit.start, 0), textNode.length));
+      range.setEnd(textNode, Math.min(Math.max(hit.end, 0), textNode.length));
+      for (const rect of Array.from(range.getClientRects())) {
+        if (totalRects >= 600) break;
+        totalRects += 1;
+        marks.push({
+          left: box.left - parentBox.left + (rect.left - mirrorBox.left),
+          top: box.top - parentBox.top + (rect.top - mirrorBox.top),
+          width: rect.width,
+          height: rect.height,
+          current: index === findCurrent,
+        });
+      }
+      if (totalRects >= 600) break;
+    }
+    rawFindMarks = marks;
+  }
+
+  function onTextareaScroll() {
+    const element = textarea;
+    if (element) {
+      rawScrollLeft = element.scrollLeft;
+      rawScrollTop = element.scrollTop;
+    }
+    updateCursorMarks();
+  }
+
+  /** Measures extra caret positions in a hidden copy of the textarea text. */
+  function updateCursorMarks() {
+    const element = textarea;
+    if (!element || preview || extraCursors.length === 0) {
+      cursorMarks = [];
+      return;
+    }
+    if (!cursorMirror) {
+      const mirror = document.createElement("div");
+      mirror.setAttribute("aria-hidden", "true");
+      document.body.appendChild(mirror);
+      cursorMirror = mirror;
+    }
+    const mirror = cursorMirror;
+    styleTextMirror(element, mirror);
+    const style = getComputedStyle(element);
+    const box = element.getBoundingClientRect();
+    const parentBox = element.parentElement?.getBoundingClientRect() ?? box;
+    const lineHeight = parseFloat(style.lineHeight) || 24;
+    cursorMarks = extraCursors.map((position) => {
+      const clamped = Math.min(Math.max(position, 0), content.length);
+      mirror.textContent = content.slice(0, clamped);
+      const marker = document.createElement("span");
+      marker.textContent = "\u200b";
+      mirror.appendChild(marker);
+      return {
+        left: box.left - parentBox.left + marker.offsetLeft - element.scrollLeft,
+        top: box.top - parentBox.top + marker.offsetTop - element.scrollTop,
+        height: lineHeight,
+      };
+    });
+  }
+
+  function onTextareaMouseDown(event: MouseEvent) {
+    if (!event.ctrlKey && !event.metaKey) {
+      clickPrimary = null;
+      return;
+    }
+    clickPrimary = textarea?.selectionStart ?? 0;
+  }
+
+  /** Ctrl+Click adds or removes an extra cursor; a plain click clears them. */
+  function onTextareaClick(event: MouseEvent) {
+    if (!event.ctrlKey && !event.metaKey) {
+      clearExtraCursors();
+      onTextareaCaret();
+      return;
+    }
+    const element = textarea;
+    if (!element) return;
+    const clicked = element.selectionStart ?? 0;
+    const base = clickPrimary ?? clicked;
+    clickPrimary = null;
+    if (clicked === base) return;
+    if (extraCursors.includes(clicked)) {
+      extraCursors = extraCursors.filter((position) => position !== clicked);
+    } else {
+      extraCursors = normalizeCursors([...extraCursors, clicked], content.length).filter(
+        (position) => position !== base,
+      );
+    }
+    element.setSelectionRange(base, base);
+    rememberCaret();
+    updateCursorMarks();
+  }
+
+  function applyMultiEdit(result: MultiCursorResult) {
+    const before = content;
+    content = result.text;
+    extraCursors = normalizeCursors(result.extras, content.length).filter(
+      (position) => position !== result.primary,
+    );
+    recordHistoryFrom(before);
+    scheduleAutosave();
+    slashOpen = false;
+    wikiOpen = false;
+    void tick().then(() => {
+      const element = textarea;
+      if (!element) return;
+      element.focus({ preventScroll: true });
+      element.setSelectionRange(result.primary, result.primary);
+      rememberCaret();
+      updateCursorMarks();
+      centerCaretInFocus();
+    });
+  }
+
+  /** Typing, Enter, Tab and deletion apply to every active cursor. */
+  function handleMultiCursorKey(event: KeyboardEvent): boolean {
+    if (extraCursors.length === 0) return false;
+    const element = textarea;
+    if (!element) return false;
+    if (event.isComposing || event.key === "Process") {
+      clearExtraCursors();
+      return false;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      clearExtraCursors();
+      return true;
+    }
+    if (event.ctrlKey || event.metaKey || event.altKey) {
+      clearExtraCursors();
+      return false;
+    }
+    const start = element.selectionStart ?? 0;
+    const end = element.selectionEnd ?? start;
+    if (start !== end) {
+      clearExtraCursors();
+      return false;
+    }
+    let result: MultiCursorResult | null = null;
+    if (event.key === "Backspace") {
+      result = multiDelete(content, start, extraCursors, "backward");
+    } else if (event.key === "Delete") {
+      result = multiDelete(content, start, extraCursors, "forward");
+    } else if (event.key === "Enter") {
+      result = multiInsert(content, start, extraCursors, "\n");
+    } else if (event.key === "Tab") {
+      if (event.shiftKey) {
+        clearExtraCursors();
+        return false;
+      }
+      result = multiInsert(content, start, extraCursors, "\t");
+    } else if (event.key.length === 1) {
+      result = multiInsert(content, start, extraCursors, event.key);
+    }
+    if (!result) return false;
+    event.preventDefault();
+    applyMultiEdit(result);
+    return true;
+  }
+
+  /** Focus / typewriter mode: keeps the caret line near the screen centre. */
+  function centerCaretInFocus() {
+    if (!focusMode) return;
+    requestAnimationFrame(() => {
+      if (!focusMode) return;
+      if (textarea && !preview && document.activeElement === textarea) {
+        const lineHeight = parseFloat(getComputedStyle(textarea).lineHeight) || 24;
+        const before = textarea.value.slice(0, textarea.selectionStart ?? 0);
+        const line = before.split("\n").length - 1;
+        const target = line * lineHeight - textarea.clientHeight / 2 + lineHeight / 2;
+        textarea.scrollTop = Math.max(0, target);
+        return;
+      }
+      if (!preview || !readerEl) return;
+      const selection = window.getSelection();
+      if (!selection || selection.rangeCount === 0) return;
+      const range = selection.getRangeAt(0);
+      if (!readerEl.contains(range.commonAncestorContainer)) return;
+      const rects = range.getClientRects();
+      let top = 0;
+      if (rects.length > 0) {
+        top = rects[rects.length - 1].top;
+      } else {
+        const node = range.startContainer;
+        const element =
+          node.nodeType === Node.ELEMENT_NODE
+            ? (node as HTMLElement)
+            : node.parentElement;
+        const box = element?.getBoundingClientRect();
+        if (!box) return;
+        top = box.top;
+      }
+      const rootRect = readerEl.getBoundingClientRect();
+      readerEl.scrollTop += top - rootRect.top - readerEl.clientHeight / 2 + 12;
+    });
+  }
+
+  function toggleFocusMode() {
+    focusMode = !focusMode;
+    if (focusMode) {
+      closePopovers();
+      store.toast("وضع التركيز — اضغط Esc للخروج");
+    }
+    void tick().then(() => {
+      if (!preview) textarea?.focus();
+      else readerEl?.focus();
+      centerCaretInFocus();
+    });
   }
 
   /** The window lost focus (minimize, desktop, another app): keep the caret. */
@@ -1731,6 +2808,27 @@
     window.addEventListener("blur", onEditorWindowBlur);
     window.addEventListener("focus", onEditorWindowFocus);
     window.addEventListener("pointerdown", onEditorPointerDown, true);
+    window.addEventListener("beforeunload", flushDraft);
+    window.addEventListener("pagehide", flushDraft);
+    const onFocusEscape = (event: KeyboardEvent) => {
+      if (focusMode && event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleFocusMode();
+      }
+    };
+    const onCompositionStart = () => {
+      composing = true;
+      clearExtraCursors();
+      clearTimeout(liveTimer);
+    };
+    const onCompositionEnd = () => {
+      composing = false;
+      scheduleLivePreview();
+    };
+    window.addEventListener("keydown", onFocusEscape, true);
+    window.addEventListener("compositionstart", onCompositionStart, true);
+    window.addEventListener("compositionend", onCompositionEnd, true);
     document.addEventListener("selectionchange", rememberReaderCaret);
     return () => {
       window.removeEventListener("noterust:attach-image", onAttachedImage);
@@ -1739,6 +2837,11 @@
       window.removeEventListener("blur", onEditorWindowBlur);
       window.removeEventListener("focus", onEditorWindowFocus);
       window.removeEventListener("pointerdown", onEditorPointerDown, true);
+      window.removeEventListener("beforeunload", flushDraft);
+      window.removeEventListener("pagehide", flushDraft);
+      window.removeEventListener("keydown", onFocusEscape, true);
+      window.removeEventListener("compositionstart", onCompositionStart, true);
+      window.removeEventListener("compositionend", onCompositionEnd, true);
       document.removeEventListener("selectionchange", rememberReaderCaret);
       clearTimeout(plainPasteTimer);
     };
@@ -1759,6 +2862,7 @@
    */
   async function onTextareaPaste(event: ClipboardEvent) {
     if (trashed || note?.isLocked) return;
+    clearExtraCursors();
     const plain = takePlainPaste();
     const image = clipboardImage(event);
     if (image) {
@@ -1773,8 +2877,22 @@
     // Anything that is not one link is exactly what the browser pastes itself.
     if (!url) return;
     event.preventDefault();
-    // Ctrl+Shift+V keeps the bare address; a normal paste links the site name.
-    insertText(plain ? url : markdownLink(url, html));
+    if (plain) {
+      // Ctrl+Shift+V keeps the bare address.
+      insertText(url);
+      return;
+    }
+    const element = textarea;
+    const start = element?.selectionStart ?? 0;
+    const end = element?.selectionEnd ?? start;
+    const selected = element && end > start ? content.slice(start, end) : "";
+    if (selected.trim() !== "") {
+      // Pasting a link on selected text makes that text the link label.
+      const label = selected.replace(/([\\\[\]`*_])/g, "\\$1");
+      insertText(`[${label}](${url})`);
+    } else {
+      insertText(markdownLink(url, html));
+    }
   }
 
   /** Inside the preview, images and links are placed, text pastes as plain. */
@@ -1801,7 +2919,17 @@
       return;
     }
     if (url) {
-      pasteLinkInReader(url, siteName(url, html), markdownLink(url, html));
+      const selection = window.getSelection();
+      const selected =
+        selection && !selection.isCollapsed && readerEl?.contains(selection.anchorNode)
+          ? selection.toString().replace(/\n+/g, " ").trim()
+          : "";
+      if (selected) {
+        const label = selected.replace(/([\\\[\]`*_])/g, "\\$1");
+        insertMarkdownInReader(`[${label}](${url})`);
+      } else {
+        pasteLinkInReader(url, siteName(url, html), markdownLink(url, html));
+      }
       return;
     }
     pasteTextInReader(text);
@@ -1900,8 +3028,34 @@
   }
 
   /** Zoom/rotate buttons and the code-block copy button live in the preview. */
+  function toggleHeadingFold(heading: HTMLElement) {
+    const root = readerEl;
+    if (!root) return;
+    const match = /^H([1-6])$/.exec(heading.tagName);
+    if (!match) return;
+    const level = Number(match[1]);
+    const collapsed = !heading.classList.contains("is-folded");
+    heading.classList.toggle("is-folded", collapsed);
+    heading.querySelector<HTMLElement>(".md-fold")?.classList.toggle("is-folded", collapsed);
+    let sibling = heading.nextElementSibling as HTMLElement | null;
+    while (sibling) {
+      const headingMatch = /^H([1-6])$/.exec(sibling.tagName);
+      if (headingMatch && Number(headingMatch[1]) <= level) break;
+      sibling.hidden = collapsed;
+      sibling = sibling.nextElementSibling as HTMLElement | null;
+    }
+  }
+
   function onReaderClick(event: MouseEvent) {
     const target = event.target as HTMLElement;
+    const fold = target.closest<HTMLElement>(".md-fold");
+    if (fold) {
+      event.preventDefault();
+      event.stopPropagation();
+      const heading = fold.closest<HTMLElement>("h1, h2, h3, h4, h5, h6");
+      if (heading) toggleHeadingFold(heading);
+      return;
+    }
     // The preview is editable, so a click on a link must never navigate the
     // window itself: Ctrl (⌘) hands the address to the default browser, any
     // other click only puts the caret in the text as usual.
@@ -2219,9 +3373,167 @@
     current.figure.classList.remove("is-picking");
   }
 
+  /** Puts the preview caret at the start or end of one element. */
+  function placeReaderCaretAt(element: HTMLElement, atEnd: boolean) {
+    const root = readerEl;
+    if (!root) return;
+    root.focus({ preventScroll: true });
+    const selection = window.getSelection();
+    if (!selection) return;
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    range.collapse(!atEnd);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    savedRange = range.cloneRange();
+    readerEditing = true;
+    rememberReaderCaret();
+  }
+
+  /** Enter inside a preview list continues the list or exits an empty item. */
+  function handleReaderListEnter(event: KeyboardEvent): boolean {
+    const root = readerEl;
+    if (!root || trashed || lockedView) return false;
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return false;
+    const range = selection.getRangeAt(0);
+    if (!range.collapsed || !root.contains(range.commonAncestorContainer)) return false;
+    const node = range.startContainer;
+    const element = node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement;
+    const li = element?.closest<HTMLElement>("li") ?? null;
+    if (!li || !root.contains(li)) return false;
+    const list = li.parentElement;
+    if (!list || (list.tagName !== "UL" && list.tagName !== "OL")) return false;
+    const isTask = li.classList.contains("md-task");
+    const textEl = (isTask ? li.querySelector<HTMLElement>(".md-task-text") : li) ?? li;
+    if (element?.closest(".md-check")) return false;
+    const plain = (isTask ? textEl.textContent : li.textContent)?.trim() ?? "";
+    const before = content;
+    if (!plain) {
+      event.preventDefault();
+      if (list.children.length > 1) {
+        const previous = li.previousElementSibling as HTMLElement | null;
+        const next = li.nextElementSibling as HTMLElement | null;
+        li.remove();
+        content = htmlToMarkdown(root);
+        recordHistoryFrom(before);
+        scheduleAutosave();
+        const target = (previous ?? next) as HTMLElement | null;
+        if (target) {
+          const targetText = isTask
+            ? (target.querySelector<HTMLElement>(".md-task-text") ?? target)
+            : target;
+          placeReaderCaretAt(targetText, true);
+        }
+      } else {
+        const paragraph = document.createElement("p");
+        paragraph.appendChild(document.createElement("br"));
+        list.replaceWith(paragraph);
+        content = htmlToMarkdown(root);
+        recordHistoryFrom(before);
+        scheduleAutosave();
+        placeReaderCaretAt(paragraph, true);
+      }
+      return true;
+    }
+    event.preventDefault();
+    try {
+      if (isTask && !textEl.contains(range.startContainer) && range.startContainer !== textEl) {
+        return false;
+      }
+      const tailRange = document.createRange();
+      tailRange.setStart(range.startContainer, range.startOffset);
+      tailRange.setEnd(textEl, textEl.childNodes.length);
+      const tail = tailRange.extractContents();
+      const nextItem = document.createElement("li");
+      if (li.classList.contains("md-nested")) nextItem.classList.add("md-nested");
+      let target: HTMLElement = nextItem;
+      if (isTask) {
+        nextItem.classList.add("md-task");
+        const check = document.createElement("span");
+        check.className = "md-check";
+        check.setAttribute("role", "checkbox");
+        check.setAttribute("aria-checked", "false");
+        check.setAttribute("title", "تحديد كمكتمل");
+        const text = document.createElement("span");
+        text.className = "md-task-text";
+        text.appendChild(tail);
+        nextItem.appendChild(check);
+        nextItem.appendChild(text);
+        target = text;
+      } else {
+        nextItem.appendChild(tail);
+      }
+      li.after(nextItem);
+      content = htmlToMarkdown(root);
+      recordHistoryFrom(before);
+      scheduleAutosave();
+      placeReaderCaretAt(target, false);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Delete removes the image that was clicked, without asking first. */
   function onReaderKeydown(event: KeyboardEvent) {
     if (handleHistoryKeys(event)) return;
+    if (handleFormatShortcut(event)) return;
+    if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.isComposing &&
+      handleReaderListEnter(event)
+    ) {
+      return;
+    }
+    if (event.key === "Tab") {
+      const currentSelection = window.getSelection();
+      const anchor = currentSelection?.anchorNode ?? null;
+      const anchorElement = anchor
+        ? anchor.nodeType === Node.ELEMENT_NODE
+          ? (anchor as HTMLElement)
+          : anchor.parentElement
+        : null;
+      const cell = anchorElement?.closest<HTMLElement>("td, th") ?? null;
+      const table = cell?.closest("table");
+      if (cell && table) {
+        event.preventDefault();
+        const cells = Array.from(table.querySelectorAll<HTMLElement>("td, th"));
+        const index = cells.indexOf(cell as HTMLElement);
+        const next = cells[index + (event.shiftKey ? -1 : 1)];
+        if (next) {
+          if (!next.hasAttribute("tabindex")) next.setAttribute("tabindex", "-1");
+          next.focus();
+          const selection = window.getSelection();
+          if (selection) {
+            const range = document.createRange();
+            range.selectNodeContents(next);
+            range.collapse(false);
+            selection.removeAllRanges();
+            selection.addRange(range);
+            savedRange = range.cloneRange();
+            readerEditing = true;
+          }
+        }
+        return;
+      }
+      const listItem = anchorElement?.closest<HTMLElement>("li") ?? null;
+      if (listItem && readerEl?.contains(listItem)) {
+        event.preventDefault();
+        const before = content;
+        if (event.shiftKey) listItem.classList.remove("md-nested");
+        else listItem.classList.add("md-nested");
+        content = htmlToMarkdown(readerEl);
+        recordHistoryFrom(before);
+        scheduleAutosave();
+        rememberReaderCaret();
+        return;
+      }
+    }
     // Selected text belongs to the browser: Delete must remove that text, not
     // the image that was clicked earlier.
     const selection = window.getSelection();
@@ -2290,6 +3602,7 @@
   function refreshPreview() {
     stopColorPicker();
     readerEditing = false;
+    sourcePeek = "";
     // The picture nodes are rebuilt, so any earlier pick is gone with them.
     selectedImage = null;
     const html = renderMarkdown(content, imageAssets);
@@ -2298,6 +3611,7 @@
     // changes the DOM while previewHtml stays old, so an undo back to the old
     // text (often empty) must write the DOM itself or stale lines stay visible.
     if (readerEl && readerEl.innerHTML !== html) readerEl.innerHTML = html;
+    previewRevision += 1;
     void tick().then(() => {
       layoutImages();
       void refreshReader();
@@ -2421,14 +3735,27 @@
     handleCommand(command.name);
   });
   onDestroy(() => {
+    flushDraft();
     stopColorPicker();
     unsubscribe();
     clearTimeout(htmlTimer);
     clearTimeout(saveTimer);
     clearTimeout(listTimer);
+    clearTimeout(draftTimer);
+    clearTimeout(liveTimer);
+    clearFindHighlights();
+    clearTimeout(findMarksTimer);
+    cursorMirror?.remove();
+    cursorMirror = null;
+    findMirror?.remove();
+    findMirror = null;
   });
 
   function handleCommand(name: EditorCommand) {
+    if (name === "toggle-focus") {
+      toggleFocusMode();
+      return;
+    }
     switch (name) {
       case "find":
         if (!note || lockedView) return;
@@ -2582,7 +3909,12 @@
 
 <svelte:window on:click={closePopovers} />
 
-<section class="editor-pane" class:compact={$compact}>
+<section
+  class="editor-pane"
+  class:compact={$compact}
+  class:focus-mode={focusMode}
+  style={`--read-line:${lineHeightSetting}`}
+>
   <div class="tabs">
     <div class="tab-strip">
       {#each $tabs as tab (tab.id)}
@@ -2669,6 +4001,48 @@
         <button class="icon-btn" class:active={formatOpen} title="تنسيق النص" on:click={() => (formatOpen = !formatOpen)}>Aa</button>
         {#if formatOpen}
           <div class="popover format">
+            <div class="format-settings" on:mousedown|stopPropagation>
+              <label class="format-row">
+                <span>الخط</span>
+                <select
+                  value={fontFamilySetting}
+                  on:change={(event) =>
+                    void store.updateSetting("font_family", (event.currentTarget as HTMLSelectElement).value)}
+                >
+                  <option value="Cairo">Cairo</option>
+                  <option value="IBM Plex Sans Arabic">IBM Plex Sans Arabic</option>
+                  <option value="Segoe UI">Segoe UI</option>
+                  <option value="Noto Naskh Arabic">Noto Naskh Arabic</option>
+                  <option value="Tahoma">Tahoma</option>
+                </select>
+              </label>
+              <label class="format-row">
+                <span>الحجم</span>
+                <select
+                  value={String(fontSizeSetting)}
+                  on:change={(event) =>
+                    void store.updateSetting("font_size", (event.currentTarget as HTMLSelectElement).value)}
+                >
+                  {#each [13, 14, 15, 16, 17, 18, 20, 22, 24, 26] as size (size)}
+                    <option value={String(size)}>{size}</option>
+                  {/each}
+                </select>
+              </label>
+              <label class="format-row">
+                <span>تباعد الأسطر</span>
+                <select
+                  value={lineHeightSetting}
+                  on:change={(event) =>
+                    void store.updateSetting("line_height", (event.currentTarget as HTMLSelectElement).value)}
+                >
+                  <option value="1.4">مضغوط</option>
+                  <option value="1.55">عادي</option>
+                  <option value="1.8">مريح</option>
+                  <option value="2.1">واسع</option>
+                </select>
+              </label>
+            </div>
+            <div class="separator"></div>
             <button on:click={() => { wrapSelection("**"); formatOpen = false; }}>**عريض**</button>
             <button on:click={() => { wrapSelection("_"); formatOpen = false; }}>_مائل_</button>
             <button on:click={() => { wrapSelection("~~"); formatOpen = false; }}>~~يتوسطه خط~~</button>
@@ -2709,14 +4083,21 @@
         >
       {/if}
       {#if !htmlPreview}
-        <button
-          class="icon-btn"
-          class:active={preview}
-          title={preview ? "تحرير النص (Ctrl+E)" : "معاينة Markdown منسّقة (Ctrl+E)"}
-          on:click={togglePreview}
-          >{preview ? "✎" : "👁"}</button
-        >
+              <button
+        class="icon-btn"
+        class:active={preview}
+        title={preview ? "تحرير النص (Ctrl+E)" : "معاينة Markdown منسّقة (Ctrl+E)"}
+        on:click={togglePreview}
+        >{preview ? "✎" : "👁"}</button
+      >
       {/if}
+      <button
+        class="icon-btn"
+        class:active={focusMode}
+        title={focusMode ? "الخروج من وضع التركيز (Esc)" : "وضع التركيز (Typewriter)"}
+        aria-label="وضع التركيز"
+        on:click={toggleFocusMode}>◎</button
+      >
       <button
         class="icon-btn"
         class:active={$alwaysOnTop}
@@ -2748,6 +4129,13 @@
       <button class="icon-btn" title="تاريخ الإصدارات" on:click={() => (versionsOpen = true)}>
         <Icon name="history" />
       </button>
+      <button
+        class="icon-btn"
+        title="الروابط الواردة (Backlinks)"
+        aria-label="الروابط الواردة"
+        on:click={() => void openBacklinks()}
+      ><Icon name="book" /></button
+      >
       <span class="spacer"></span>
       <button class="icon-btn" class:active={findOpen} title="بحث (Ctrl+F)" on:click={() => (findOpen = !findOpen)}>
         <Icon name="search" />
@@ -2948,6 +4336,7 @@
         {:else if preview}
           <div
             class="reader scroll"
+            class:auto-dir={directionAttr === "auto"}
             class:editing={readerEditing}
             class:empty={!content.trim() && !trashed && !lockedView}
             dir={directionAttr}
@@ -2965,6 +4354,7 @@
             on:focus={() => (readerEditing = true)}
             on:blur={() => {
               readerEditing = false;
+              sourcePeek = "";
               if (dirty) void saveNow();
             }}
           >
@@ -2974,6 +4364,7 @@
           <textarea
             bind:this={textarea}
             class="text"
+            class:auto-dir={directionAttr === "auto"}
             class:nowrap={!wrap}
             value={content}
             dir={directionAttr}
@@ -2985,19 +4376,67 @@
             on:paste={onTextareaPaste}
             on:keydown={onTextareaKeydown}
             on:wheel={onWheel}
-            on:focus={rememberCaret}
-            on:keyup={rememberCaret}
-            on:click={rememberCaret}
-            on:select={rememberCaret}
+            on:mousedown={onTextareaMouseDown}
+            on:focus={onTextareaCaret}
+            on:keyup={onTextareaCaret}
+            on:click={onTextareaClick}
+            on:select={onTextareaCaret}
+            on:scroll={onTextareaScroll}
             on:blur={() => {
               rememberCaret();
+              clearExtraCursors();
               if (dirty) void saveNow();
             }}
           ></textarea>
+          {#if findOpen && rawFindMarks.length > 0}
+            <div class="find-layer" aria-hidden="true">
+              {#each rawFindMarks as mark, index (index)}
+                <span
+                  class="find-box"
+                  class:current={mark.current}
+                  style="left:{mark.left - rawScrollLeft}px; top:{mark.top - rawScrollTop}px; width:{mark.width}px; height:{mark.height}px"
+                ></span>
+              {/each}
+            </div>
+          {/if}
+          {#if extraCursors.length > 0 && cursorMarks.length > 0}
+            <div class="multi-cursors" aria-hidden="true">
+              {#each cursorMarks as mark, index (index)}
+                <span
+                  class="multi-caret"
+                  style="left:{mark.left}px; top:{mark.top}px; height:{mark.height}px"
+                ></span>
+              {/each}
+            </div>
+          {/if}
 
           {#if slashOpen}
             <SlashMenu query={slashQuery} top={slashPos.top} left={slashPos.left} on:choose={chooseSlash} />
           {/if}
+          {#if wikiOpen}
+            <div class="wiki-menu" style="top:{wikiPos.top}px; left:{wikiPos.left}px" role="listbox" aria-label="ربط بملاحظة">
+              <div class="wiki-head">ربط بملاحظة</div>
+              {#each wikiItems as item, index (item.id)}
+                <button
+                  class="wiki-item"
+                  class:selected={index === wikiIndex}
+                  role="option"
+                  aria-selected={index === wikiIndex}
+                  on:mousedown|preventDefault
+                  on:click={() => chooseWiki(item.title)}
+                >{item.title}</button>
+              {/each}
+              {#if wikiItems.length === 0}
+                <div class="wiki-empty">{wikiCache ? "لا توجد ملاحظة مطابقة" : "جارٍ التحميل…"}</div>
+              {/if}
+            </div>
+          {/if}
+        {/if}
+        {#if preview && sourcePeek}
+          <div class="source-peek" dir="auto" aria-hidden="true">
+            <span>المصدر</span>
+            <code>{sourcePeek}</code>
+          </div>
         {/if}
       </div>
 
@@ -3021,7 +4460,7 @@
         />
       {/if}
 
-      <StatusBar {content} {note} {wrap} />
+      <StatusBar {content} {note} {wrap} {selectedText} />
     {/if}
   {/if}
 </section>
@@ -3050,6 +4489,28 @@
       lockMode = null;
     }}
   />
+{/if}
+
+{#if backlinksOpen}
+  <Modal title="الروابط الواردة" on:close={() => (backlinksOpen = false)}>
+    {#if backlinksLoading}
+      <p class="muted">جارٍ البحث…</p>
+    {:else if backlinks.length === 0}
+      <p class="muted">لا توجد ملاحظات تشير إلى هذه الملاحظة.</p>
+    {:else}
+      <div class="backlinks">
+        {#each backlinks as item (item.id)}
+          <button
+            class="btn small ghost backlink"
+            on:click={() => {
+              backlinksOpen = false;
+              void store.openNote(item.id);
+            }}
+          >{item.title}</button>
+        {/each}
+      </div>
+    {/if}
+  </Modal>
 {/if}
 
 {#if versionsOpen && note}
@@ -3465,6 +4926,7 @@
     position: relative;
     display: flex;
     min-height: 0;
+    background: var(--bg);
   }
 
   /* Rendered HTML file: the page runs in an isolated frame, the source
@@ -3839,6 +5301,29 @@
     list-style-type: circle;
   }
 
+  .reader :global(.md-fold) {
+    display: inline-block;
+    margin-inline-end: 5px;
+    color: var(--text-faint);
+    font-size: 0.65em;
+    font-weight: 400;
+    cursor: pointer;
+    user-select: none;
+    vertical-align: middle;
+  }
+
+  .reader :global(.md-fold)::before {
+    content: "▾";
+  }
+
+  .reader :global(.md-fold.is-folded)::before {
+    content: "▸";
+  }
+
+  .reader :global(.md-fold:hover) {
+    color: var(--accent);
+  }
+
   .reader :global(li.md-task) {
     list-style: none;
     display: flex;
@@ -3949,6 +5434,27 @@
     white-space: pre;
   }
 
+  .reader :global(pre.md-code .tok-kw) {
+    color: #c586c0;
+  }
+
+  .reader :global(pre.md-code .tok-str) {
+    color: #98c379;
+  }
+
+  .reader :global(pre.md-code .tok-com) {
+    color: var(--text-faint);
+    font-style: italic;
+  }
+
+  .reader :global(pre.md-code .tok-num) {
+    color: #d19a66;
+  }
+
+  .reader :global(pre.md-code .tok-fn) {
+    color: #61afef;
+  }
+
   .reader :global(.md-table-wrap) {
     overflow-x: auto;
     margin: 0 0 var(--read-gap);
@@ -3964,6 +5470,13 @@
   .reader :global(td) {
     border: 1px solid var(--border);
     padding: 7px 11px;
+    caret-color: var(--accent);
+  }
+
+  .reader :global(td:focus),
+  .reader :global(th:focus) {
+    outline: 2px solid var(--accent-soft);
+    outline-offset: -2px;
   }
 
   .reader :global(th) {
@@ -3981,7 +5494,9 @@
     width: 100%;
     border: none;
     border-radius: 0;
-    background: var(--bg);
+    position: relative;
+    z-index: 1;
+    background: transparent;
     padding: 18px 24px 28px;
     resize: none;
     line-height: var(--read-line);
@@ -3994,9 +5509,206 @@
     border: none;
   }
 
+  .source-peek {
+    position: absolute;
+    bottom: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 6;
+    max-width: min(680px, 90%);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-raised);
+    color: var(--text-muted);
+    font-size: 0.76em;
+    box-shadow: var(--shadow);
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .source-peek span {
+    color: var(--accent);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .source-peek code {
+    font-family: inherit;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    unicode-bidi: plaintext;
+  }
+
+  .editor-pane.focus-mode .source-peek {
+    display: none;
+  }
+
+  .find-layer {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .find-box {
+    position: absolute;
+    border-radius: 2px;
+    background: rgba(232, 184, 48, 0.28);
+  }
+
+  .find-box.current {
+    background: rgba(232, 184, 48, 0.55);
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+
+  .multi-cursors {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    pointer-events: none;
+    z-index: 4;
+  }
+
+  .multi-caret {
+    position: absolute;
+    width: 2px;
+    border-radius: 1px;
+    background: var(--accent);
+    animation: multi-blink 1s step-end infinite;
+  }
+
+  @keyframes multi-blink {
+    50% {
+      opacity: 0.35;
+    }
+  }
+
+  .reader {
+    scroll-behavior: smooth;
+  }
+
+  .editor-pane.focus-mode .tabs,
+  .editor-pane.focus-mode .toolbar,
+  .editor-pane.focus-mode .format-bar,
+  .editor-pane.focus-mode .head,
+  .editor-pane.focus-mode .status,
+  .editor-pane.focus-mode :global(.find) {
+    display: none;
+  }
+
+  .editor-pane.focus-mode .text,
+  .editor-pane.focus-mode .reader {
+    width: min(780px, 100%);
+    align-self: center;
+    padding-top: 42vh;
+    padding-bottom: 46vh;
+    scroll-behavior: auto;
+  }
+
+  .format-settings {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 8px 8px;
+    min-width: 190px;
+  }
+
+  .format-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 0.78em;
+    color: var(--text-muted);
+  }
+
+  .format-row select {
+    min-width: 112px;
+    font-size: 0.95em;
+    padding: 3px 6px;
+  }
+
+  .wiki-menu {
+    position: absolute;
+    z-index: 41;
+    width: 260px;
+    max-height: 240px;
+    overflow-y: auto;
+    padding: 5px;
+    background: var(--bg-raised);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+  }
+
+  .wiki-head {
+    padding: 6px 8px 4px;
+    color: var(--text-faint);
+    font-size: 0.72em;
+  }
+
+  .wiki-item {
+    display: block;
+    width: 100%;
+    padding: 7px 9px;
+    border-radius: 6px;
+    text-align: right;
+    font-size: 0.86em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .wiki-item:hover,
+  .wiki-item.selected {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .wiki-empty {
+    padding: 10px;
+    color: var(--text-faint);
+    font-size: 0.82em;
+  }
+
+  .backlinks {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .backlink {
+    justify-content: flex-start;
+    text-align: right;
+  }
+
   .text.nowrap {
     white-space: pre;
     overflow-x: auto;
+  }
+
+  /* In automatic mode each line takes its direction from its first strong
+     character, so Arabic and English lines can share one note safely. */
+  .text.auto-dir {
+    unicode-bidi: plaintext;
+  }
+
+  .reader.auto-dir :global(p),
+  .reader.auto-dir :global(h1),
+  .reader.auto-dir :global(h2),
+  .reader.auto-dir :global(h3),
+  .reader.auto-dir :global(h4),
+  .reader.auto-dir :global(h5),
+  .reader.auto-dir :global(h6),
+  .reader.auto-dir :global(li),
+  .reader.auto-dir :global(blockquote) {
+    unicode-bidi: plaintext;
   }
 
   .empty.click-target {

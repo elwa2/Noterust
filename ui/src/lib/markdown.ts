@@ -2,6 +2,8 @@
    Everything is escaped before any tag is emitted, so note text can never
    inject HTML (the preview is rendered with `{@html}`). */
 
+import { highlightCode } from "./codeHighlight";
+
 function escapeHtml(text: string): string {
   return text.replace(/[&<>"']/g, (char) => {
     switch (char) {
@@ -366,7 +368,7 @@ export function renderMarkdown(
       const lang = fence[1] ? ` data-lang="${escapeHtml(fence[1])}"` : "";
       out.push(
         `<div class="md-code-block"><button type="button" class="md-copy" data-act="copy-code" title="نسخ الكود كاملاً" aria-label="نسخ الكود كاملاً">نسخ</button>` +
-          `<pre class="md-code"${lang} dir="ltr"><code>${escapeHtml(body.join("\n"))}</code></pre></div>`,
+          `<pre class="md-code"${lang} dir="ltr"><code>${highlightCode(body.join("\n"), fence[1] ?? "")}</code></pre></div>`,
       );
       continue;
     }
@@ -374,7 +376,9 @@ export function renderMarkdown(
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     if (heading) {
       const level = heading[1].length;
-      out.push(`<h${level}>${inline(heading[2].trim())}</h${level}>`);
+      out.push(
+        `<h${level}><span class="md-fold" contenteditable="false" data-act="fold" role="button" title="طي/فتح القسم" aria-label="طي أو فتح القسم"></span>${inline(heading[2].trim())}</h${level}>`,
+      );
       i += 1;
       continue;
     }
@@ -437,11 +441,11 @@ export function renderMarkdown(
         if (!item) break;
         if (/\d/.test(item[2]) !== ordered) break;
         const nested = item[1].length >= 2;
-        const task = /^\[( |x|X)\]\s+(.*)$/.exec(item[3]);
+        const task = /^\[( |x|X)\](?:\s+(.*))?$/.exec(item[3]);
         if (task) {
           const checked = task[1].toLowerCase() === "x";
           items.push(
-            `<li class="md-task${nested ? " md-nested" : ""}"><span class="md-check${checked ? " on" : ""}" role="checkbox" aria-checked="${checked ? "true" : "false"}" title="${checked ? "تحديد كغير مكتمل" : "تحديد كمكتمل"}">${checked ? "✓" : ""}</span><span class="md-task-text${checked ? " done" : ""}">${inline(task[2])}</span></li>`,
+            `<li class="md-task${nested ? " md-nested" : ""}"><span class="md-check${checked ? " on" : ""}" role="checkbox" aria-checked="${checked ? "true" : "false"}" title="${checked ? "تحديد كغير مكتمل" : "تحديد كمكتمل"}">${checked ? "✓" : ""}</span><span class="md-task-text${checked ? " done" : ""}">${inline(task[2] ?? "")}</span></li>`,
           );
         } else {
           items.push(`<li${nested ? ' class="md-nested"' : ""}>${inline(item[3])}</li>`);

@@ -29,12 +29,12 @@
       template: "| العمود الأول | العمود الثاني |\n| --- | --- |\n|  |  |\n",
       caret: 2,
     },
-    { label: "تاريخ اليوم", hint: "إدراج التاريخ والوقت", template: `[[${todayStamp()}]]\n`, caret: 0 },
+    { label: "تاريخ اليوم", hint: "إدراج التاريخ والوقت", template: `${todayStamp()}\n`, caret: 0 },
   ];
 
   let selected = 0;
 
-  $: filtered = items.filter((item) => item.label.includes(query.trim()));
+  $: filtered = items.filter((item) => `${item.label} ${item.hint}`.includes(query.trim()));
   $: visible = filtered;
   $: if (selected >= visible.length) selected = 0;
 

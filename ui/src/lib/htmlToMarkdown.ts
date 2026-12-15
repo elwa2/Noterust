@@ -55,7 +55,7 @@ function inline(node: Node): string {
         const suffix = options.length > 0 ? `{${options.join(" ")}}` : "";
         return `![${alt}](${source})${suffix}`;
       }
-      if (el.classList.contains("md-check")) return "";
+      if (el.classList.contains("md-check") || el.classList.contains("md-fold")) return "";
       return children();
     }
     default:

@@ -287,6 +287,16 @@ kbd {
   font-size: 0.84em;
 }
 
+::highlight(noterust-find) {
+  background-color: rgba(232, 184, 48, 0.28);
+  color: inherit;
+}
+
+::highlight(noterust-find-current) {
+  background-color: var(--accent);
+  color: var(--accent-text);
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;
