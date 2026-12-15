@@ -2,39 +2,50 @@
    Only the elements produced by `renderMarkdown` are understood; anything
    else falls back to its text content so no note can be corrupted. */
 
+const ESCAPABLE = /[\\`*_~]/;
+const ESCAPE_ALL = /([\\`*_~])/g;
+
 /** Escapes the characters Markdown would otherwise read as formatting.
     Square brackets are left alone: without `](` they format nothing, and
     escaping them broke `- [ ]` typed in the preview (the line stopped being a
     checklist). The renderer lifts every escape back out in `inline`. */
 export function escapeText(text: string): string {
-  return text.replace(/([\\`*_~])/g, "\\$1");
+  // Most text has nothing to escape; the check avoids a regex pass per node.
+  return ESCAPABLE.test(text) ? text.replace(ESCAPE_ALL, "\\$1") : text;
+}
+
+/** Markdown of an element's children, walked without building a node array. */
+function childrenOf(el: Node): string {
+  let out = "";
+  for (let child = el.firstChild; child; child = child.nextSibling) out += inline(child);
+  return out;
 }
 
 function inline(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) {
-    return escapeText((node.textContent ?? "").replace(/\u00a0/g, " "));
+    const raw = node.textContent ?? "";
+    return escapeText(raw.includes("\u00a0") ? raw.replace(/\u00a0/g, " ") : raw);
   }
   if (node.nodeType !== Node.ELEMENT_NODE) return "";
   const el = node as HTMLElement;
   const tag = el.tagName.toLowerCase();
-  const children = (): string => Array.from(el.childNodes).map(inline).join("");
   switch (tag) {
     case "br":
       return "\n";
     case "strong":
     case "b":
-      return `**${children()}**`;
+      return `**${childrenOf(el)}**`;
     case "em":
     case "i":
-      return `*${children()}*`;
+      return `*${childrenOf(el)}*`;
     case "del":
     case "s":
-      return `~~${children()}~~`;
+      return `~~${childrenOf(el)}~~`;
     case "code":
       return `\`${el.textContent ?? ""}\``;
     case "a": {
       const href = el.getAttribute("href") ?? "";
-      return `[${children()}](${href})`;
+      return `[${childrenOf(el)}](${href})`;
     }
     case "img": {
       const alt = el.getAttribute("alt") ?? "";
@@ -56,10 +67,10 @@ function inline(node: Node): string {
         return `![${alt}](${source})${suffix}`;
       }
       if (el.classList.contains("md-check") || el.classList.contains("md-fold")) return "";
-      return children();
+      return childrenOf(el);
     }
     default:
-      return children();
+      return childrenOf(el);
   }
 }
 
@@ -136,7 +147,7 @@ function block(el: Element): string {
 /** Converts the rendered preview back to Markdown. */
 export function htmlToMarkdown(root: Element): string {
   const blocks: string[] = [];
-  for (const node of Array.from(root.childNodes)) {
+  for (let node = root.firstChild; node; node = node.nextSibling) {
     if (node.nodeType === Node.TEXT_NODE) {
       const text = (node.textContent ?? "").trim();
       if (text) blocks.push(escapeText(text));

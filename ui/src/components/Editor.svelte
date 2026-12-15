@@ -398,22 +398,40 @@
     scheduleDraft();
   }
 
+  /** Very large notes skip the browser draft copy: writing megabytes to
+      localStorage on every pause freezes typing, and autosave still keeps the
+      note. */
+  const DRAFT_MAX_CHARS = 500_000;
+
+  function draftAllowed(text: string): boolean {
+    return text.length <= DRAFT_MAX_CHARS;
+  }
+
+  /** Longer pauses for bigger notes keep the serialisation off the typing path. */
+  function draftDelay(text: string): number {
+    return 700 + Math.min(1800, Math.floor(text.length / 20_000) * 200);
+  }
+
   /** Writes a local crash-recovery copy after typing settles. Locked notes
       never get a draft so their clear text stays off browser storage. */
   function scheduleDraft() {
     clearTimeout(draftTimer);
     const current = note;
     if (!current || current.isLocked) return;
+    const text = content;
+    if (!draftAllowed(text)) return;
     draftTimer = setTimeout(() => {
       if (dirty && note?.id === current.id && !current.isLocked) {
         saveDraft(current.id, content);
       }
-    }, 700);
+    }, draftDelay(text));
   }
 
   function flushDraft() {
     const current = note;
-    if (current && !current.isLocked && dirty) saveDraft(current.id, content);
+    if (current && !current.isLocked && dirty && draftAllowed(content)) {
+      saveDraft(current.id, content);
+    }
   }
 
   /** Remembers the text a change started from. Typing is grouped by word and
