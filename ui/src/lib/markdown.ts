@@ -167,8 +167,31 @@ function safeHref(raw: string): string {
 }
 
 function inline(text: string): string {
+<<<<<<< HEAD
+  // A backslash keeps the next character literal (`\[not a link\]`). Those
+  // characters are put aside before links, emphasis and pictures are matched,
+  // and come back as plain text at the end. Without this the preview showed
+  // the backslashes themselves, and every edit in the preview put one more
+  // backslash in front of every bracket of the note.
+  const literals: string[] = [];
+  let value = text.replace(/\\([\\`*_[\]()#!~>|+.\-])/g, (_match, char: string) => {
+    literals.push(char);
+=======
+  // `htmlToMarkdown` writes a backslash before characters Markdown would
+  // otherwise read as formatting. Those characters are lifted out first so no
+  // rule below can see them, then put back as plain text at the end. Without
+  // this the backslashes stayed on screen (typing `*` or pasting a link showed
+  // `\*`) and the editable preview escaped them again on every keystroke, so
+  // `[` became `\[`, then `\\\[`, growing without end.
+  const literals: string[] = [];
+  let value = text.replace(/\\([\\`*_[\]~])/g, (_match, char: string) => {
+    literals.push(escapeHtml(char));
+>>>>>>> 733382c3d919e17189aca0d305e45dcd8f5525a3
+    return `\u0001${literals.length - 1}\u0001`;
+  });
+
   const codes: string[] = [];
-  let value = text.replace(/`([^`]+)`/g, (_match, code: string) => {
+  value = value.replace(/`([^`]+)`/g, (_match, code: string) => {
     codes.push(escapeHtml(code));
     return `\u0000${codes.length - 1}\u0000`;
   });
@@ -197,6 +220,14 @@ function inline(text: string): string {
     /\u0000(\d+)\u0000/g,
     (_match, index: string) => `<code>${codes[Number(index)] ?? ""}</code>`,
   );
+<<<<<<< HEAD
+  value = value.replace(
+    /\u0001(\d+)\u0001/g,
+    (_match, index: string) => escapeHtml(literals[Number(index)] ?? ""),
+  );
+=======
+  value = value.replace(/\u0001(\d+)\u0001/g, (_match, index: string) => literals[Number(index)] ?? "");
+>>>>>>> 733382c3d919e17189aca0d305e45dcd8f5525a3
   return value;
 }
 

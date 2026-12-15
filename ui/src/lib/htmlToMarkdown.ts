@@ -2,9 +2,12 @@
    Only the elements produced by `renderMarkdown` are understood; anything
    else falls back to its text content so no note can be corrupted. */
 
-/** Escapes the characters Markdown would otherwise read as formatting. */
+/** Escapes the characters Markdown would otherwise read as formatting.
+    Square brackets are left alone: without `](` they format nothing, and
+    escaping them broke `- [ ]` typed in the preview (the line stopped being a
+    checklist). The renderer lifts every escape back out in `inline`. */
 export function escapeText(text: string): string {
-  return text.replace(/([\\`*_[\]])/g, "\\$1");
+  return text.replace(/([\\`*_~])/g, "\\$1");
 }
 
 function inline(node: Node): string {

@@ -192,6 +192,8 @@ export const api = {
   saveHtmlLab: (data: string) => call<void>("save_html_lab", { data }),
   loadHtmlLab: () => call<string | null>("load_html_lab"),
   setHtmlPreview: (html: string) => call<void>("set_html_preview", { html }),
+  /** Writes the document as a `.html` file on the desktop and returns its path. */
+  saveHtmlToDesktop: (data: string) => call<string>("save_html_to_desktop", { data }),
   saveAttachment: (data: string, ext: string) =>
     call<string>("save_attachment", { data, ext }),
   importAttachment: (path: string) => call<string>("import_attachment", { path }),

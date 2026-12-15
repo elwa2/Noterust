@@ -743,10 +743,12 @@
       // An HTML note shows its own page, which has no Markdown text to edit.
       if (!preview) return;
       // The rendered preview keeps the note in blocks of its own: the selected
-      // lines become checklist items, and a bare caret only gets the marker
-      // typed where the caret is.
-      if (prefix === "- [ ] " && checklistSelection()) return;
+      // lines become checklist items, and so does the line under a bare caret.
       if (prefix === "- [ ] ") {
+        // A selection converts every line it touches; a bare caret converts
+        // the line it sits in — never a marker typed into the middle of it.
+        if (checklistSelection()) return;
+        if (checklistCaret()) return;
         insertMarkdownInReader(prefix);
         return;
       }
@@ -799,22 +801,64 @@
     return Array.from(element.childNodes).map((node) => node.cloneNode(true));
   }
 
-  /** The checklist nodes the selected lines of one preview block become. */
-  function tasksForBlock(block: HTMLElement, range: Range): Node[] {
-    const tag = block.tagName.toLowerCase();
-    if (tag === "ul" || tag === "ol") {
-      const list = document.createElement("ul");
-      for (const child of Array.from(block.children)) {
-        if (child.tagName.toLowerCase() !== "li") continue;
-        const item = child as HTMLLIElement;
-        list.appendChild(
-          item.classList.contains("md-task") ? item.cloneNode(true) : taskItem(clonedChildren(item)),
-        );
-      }
-      return list.children.length > 0 ? [list] : [];
+  /** Where every text node sits in the preview's plain text, in order. */
+  function textOffsets(root: Element): Map<Node, { start: number; end: number }> {
+    const offsets = new Map<Node, { start: number; end: number }>();
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let position = 0;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node as Text;
+      offsets.set(text, { start: position, end: position + text.length });
+      position += text.length;
     }
-    // A paragraph's lines are separated by `<br>`; only the selected lines
-    // become checklist items, the lines around them stay as they were.
+    return offsets;
+  }
+
+  /** The plain-text position of one edge of the selection. */
+  function boundaryOffset(
+    range: Range,
+    offsets: Map<Node, { start: number; end: number }>,
+    start: boolean,
+  ): number {
+    const container = start ? range.startContainer : range.endContainer;
+    const point = start ? range.startOffset : range.endOffset;
+    const own = offsets.get(container);
+    if (own) return own.start + Math.min(point, own.end - own.start);
+    // An element boundary sits between two text nodes; it snaps to the one that
+    // starts there.
+    const probe = document.createRange();
+    probe.setStart(container, point);
+    probe.collapse(true);
+    for (const [node, span] of offsets) {
+      if (probe.comparePoint(node, 0) >= 0) return span.start;
+    }
+    return Number.MAX_SAFE_INTEGER;
+  }
+
+  /** The plain-text span of a run of nodes, or null when it holds no text. */
+  function nodeSpan(
+    nodes: Node[],
+    offsets: Map<Node, { start: number; end: number }>,
+  ): { start: number; end: number } | null {
+    let start = Infinity;
+    let end = -Infinity;
+    const visit = (node: Node) => {
+      const own = offsets.get(node);
+      if (own) {
+        start = Math.min(start, own.start);
+        end = Math.max(end, own.end);
+        return;
+      }
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        for (const child of Array.from(node.childNodes)) visit(child);
+      }
+    };
+    for (const node of nodes) visit(node);
+    return Number.isFinite(start) ? { start, end } : null;
+  }
+
+  /** The lines of one paragraph, in the order the preview shows them. */
+  function paragraphLines(block: HTMLElement): Node[][] {
     const groups: Node[][] = [];
     let group: Node[] = [];
     for (const node of Array.from(block.childNodes)) {
@@ -826,20 +870,55 @@
       group.push(node);
     }
     groups.push(group);
-    const chosen = groups.map((nodes) => nodes.some((node) => range.intersectsNode(node)));
+    return groups;
+  }
+
+  function filled(nodes: Node[]): boolean {
+    return nodes.some(
+      (node) => node.nodeType !== Node.TEXT_NODE || (node.textContent ?? "").trim() !== "",
+    );
+  }
+
+  /** A paragraph that shows `lines` as its lines. */
+  function paragraphFor(lines: Node[][]): HTMLElement {
+    const paragraph = document.createElement("p");
+    lines.forEach((nodes, index) => {
+      if (index > 0) paragraph.appendChild(document.createElement("br"));
+      for (const node of nodes) paragraph.appendChild(node.cloneNode(true));
+    });
+    return paragraph;
+  }
+
+  /** The line index a bare caret sits on: the last line that starts at or
+      before it. */
+  function caretLine(
+    groups: Node[][],
+    caret: number,
+    offsets: Map<Node, { start: number; end: number }>,
+  ): number {
+    let index = 0;
+    groups.forEach((nodes, position) => {
+      const span = nodeSpan(nodes, offsets);
+      if (span && span.start <= caret) index = position;
+    });
+    return index;
+  }
+
+  /** The nodes a paragraph becomes: only the picked lines turn into checklist
+      items, the lines around them stay in a paragraph as they were. A bare
+      caret converts the single line it sits on (`single`). */
+  function paragraphNodes(
+    block: HTMLElement,
+    picked: (nodes: Node[]) => boolean,
+    single: number,
+  ): Node[] {
+    const groups = paragraphLines(block);
+    const chosen = groups.map((_, index) =>
+      single >= 0 ? index === single : picked(groups[index]),
+    );
     const first = chosen.indexOf(true);
     if (first === -1) return [];
     const last = chosen.lastIndexOf(true);
-    const filled = (nodes: Node[]): boolean =>
-      nodes.some((node) => node.nodeType !== Node.TEXT_NODE || (node.textContent ?? "").trim() !== "");
-    const paragraphFor = (lines: Node[][]): HTMLElement => {
-      const paragraph = document.createElement("p");
-      lines.forEach((nodes, index) => {
-        if (index > 0) paragraph.appendChild(document.createElement("br"));
-        for (const node of nodes) paragraph.appendChild(node.cloneNode(true));
-      });
-      return paragraph;
-    };
     const parts: Node[] = [];
     const before = groups.slice(0, first).filter(filled);
     const after = groups.slice(last + 1).filter(filled);
@@ -854,27 +933,116 @@
     return parts;
   }
 
-  /** Turns the selected lines of the preview into checklist items. */
+  /** The nodes a list becomes: the picked items turn into checklist items and
+      the rest of the list stays a list. */
+  function listNodes(
+    list: HTMLElement,
+    picked: (nodes: Node[]) => boolean,
+    single: number,
+  ): Node[] {
+    const ordered = list.tagName.toLowerCase() === "ol";
+    const parts: Node[] = [];
+    let run: HTMLLIElement[] = [];
+    let runTasks = false;
+    const flush = () => {
+      if (run.length === 0) return;
+      if (runTasks) {
+        const tasks = document.createElement("ul");
+        for (const item of run) {
+          tasks.appendChild(
+            item.classList.contains("md-task") ? item.cloneNode(true) : taskItem(clonedChildren(item)),
+          );
+        }
+        parts.push(tasks);
+      } else {
+        const copy = document.createElement(ordered ? "ol" : "ul");
+        for (const item of run) copy.appendChild(item.cloneNode(true));
+        parts.push(copy);
+      }
+      run = [];
+    };
+    let position = 0;
+    for (const child of Array.from(list.children) as HTMLElement[]) {
+      if (child.tagName.toLowerCase() !== "li") continue;
+      const task = single >= 0 ? position === single : picked([child]);
+      position += 1;
+      if (run.length > 0 && task !== runTasks) flush();
+      runTasks = task;
+      run.push(child as HTMLLIElement);
+    }
+    flush();
+    return parts;
+  }
+
+  /** Turns the selected lines of the preview into checklist items. A bare caret
+      converts the line it sits on; the rest of the note is left untouched. */
   function checklistSelection(): boolean {
     const root = readerEl;
     if (!root || trashed || lockedView) return false;
-    const selection = window.getSelection();
-    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return false;
-    const range = selection.getRangeAt(0);
-    if (!root.contains(range.commonAncestorContainer)) return false;
-    // The browser's own insertion put the marker at the end of the note when the
-    // toolbar took the focus, so the selected blocks are converted here.
+    const range = readerCaret();
+    if (!range || !root.contains(range.commonAncestorContainer)) return false;
+    const offsets = textOffsets(root);
+    const start = boundaryOffset(range, offsets, true);
+    const end = boundaryOffset(range, offsets, false);
+    const picked = (nodes: Node[]): boolean => {
+      const span = nodeSpan(nodes, offsets);
+      if (!span) return false;
+      // A bare caret sits on the block that holds it (its very end included).
+      return range.collapsed
+        ? start >= span.start && start <= span.end
+        : span.end > start && span.start < end;
+    };
+    const caretOn = (groups: Node[][]): number => {
+      const span = nodeSpan(groups.flat(), offsets);
+      if (!span || start < span.start || start > span.end) return -1;
+      return caretLine(groups, start, offsets);
+    };
+    const caretItem = (list: HTMLElement): number => {
+      let position = 0;
+      let index = -1;
+      for (const item of Array.from(list.children) as HTMLElement[]) {
+        if (item.tagName.toLowerCase() !== "li") continue;
+        const span = nodeSpan([item], offsets);
+        if (span && span.start <= start) index = position;
+        position += 1;
+      }
+      return index;
+    };
     const replacements: { block: HTMLElement; nodes: Node[] }[] = [];
     for (const child of Array.from(root.children) as HTMLElement[]) {
-      if (!range.intersectsNode(child)) continue;
-      const nodes = tasksForBlock(child, range);
+      if (!picked([child])) continue;
+      const tag = child.tagName.toLowerCase();
+      const isList = tag === "ul" || tag === "ol";
+      const isParagraph = /^(p|h[1-6]|blockquote)$/.test(tag);
+      if (!isList && !isParagraph) continue;
+      // A bare caret converts only the line (or list item) it sits on.
+      const single = range.collapsed
+        ? isList
+          ? caretItem(child)
+          : caretOn(paragraphLines(child))
+        : -1;
+      if (range.collapsed && single < 0) continue;
+      const nodes = isList
+        ? listNodes(child, picked, single)
+        : paragraphNodes(child, picked, single);
       if (nodes.length > 0) replacements.push({ block: child, nodes });
+      // A bare caret belongs to one line only.
+      if (range.collapsed && replacements.length > 0) break;
     }
-    if (replacements.length === 0) return false;
     const before = content;
-    for (const { block, nodes } of replacements) {
-      for (const node of nodes) root.insertBefore(node, block);
-      block.remove();
+    if (replacements.length === 0) {
+      // The caret sits on an empty line: its checklist item becomes a line of
+      // its own right after that block.
+      const block = Array.from(root.children).find((child) => range.intersectsNode(child));
+      if (!block) return false;
+      const list = document.createElement("ul");
+      list.appendChild(taskItem([]));
+      root.insertBefore(list, block.nextSibling);
+    } else {
+      for (const { block, nodes } of replacements) {
+        for (const node of nodes) root.insertBefore(node, block);
+        block.remove();
+      }
     }
     content = htmlToMarkdown(root);
     recordHistoryFrom(before);
@@ -882,6 +1050,112 @@
     void saveNow();
     refreshPreview();
     store.toast("تحوّلت السطور المحددة إلى قائمة تحقق");
+    return true;
+  }
+
+  /** The lines of a paragraph are separated by `<br>`, so the caret's line is
+      the group of nodes between two of them. Returns the block split into
+      parts: the lines above, the task item, and the lines below. */
+  function caretLineTasks(block: HTMLElement, caret: Node): Node[] {
+    const tag = block.tagName.toLowerCase();
+    const isBr = (node: Node): boolean =>
+      node.nodeType === Node.ELEMENT_NODE && (node as HTMLElement).tagName.toLowerCase() === "br";
+    if (tag === "ul" || tag === "ol") {
+      // Only the item under the caret becomes a task; the rest stays a list.
+      const list = document.createElement("ul");
+      for (const child of Array.from(block.children)) {
+        if (child.tagName.toLowerCase() !== "li") continue;
+        const item = child as HTMLLIElement;
+        const target = item.contains(caret) || caret === item;
+        list.appendChild(
+          target
+            ? item.classList.contains("md-task")
+              ? item.cloneNode(true)
+              : taskItem(clonedChildren(item))
+            : item.cloneNode(true),
+        );
+      }
+      return list.children.length > 0 ? [list] : [];
+    }
+    const groups: Node[][] = [];
+    let group: Node[] = [];
+    for (const child of Array.from(block.childNodes)) {
+      if (isBr(child)) {
+        groups.push(group);
+        group = [];
+        continue;
+      }
+      group.push(child);
+    }
+    groups.push(group);
+    let chosen = -1;
+    groups.forEach((nodes, index) => {
+      if (chosen !== -1) return;
+      if (nodes.some((node) => node === caret || node.contains(caret))) chosen = index;
+    });
+    if (chosen === -1) chosen = groups.length - 1;
+    const filled = (nodes: Node[]): boolean =>
+      nodes.some((node) => node.nodeType !== Node.TEXT_NODE || (node.textContent ?? "").trim() !== "");
+    const paragraphFor = (lines: Node[][]): HTMLElement => {
+      const paragraph = document.createElement("p");
+      lines.forEach((nodes, index) => {
+        if (index > 0) paragraph.appendChild(document.createElement("br"));
+        for (const node of nodes) paragraph.appendChild(node.cloneNode(true));
+      });
+      return paragraph;
+    };
+    if (tag !== "p") {
+      // A heading, quote or other block becomes the task's text as a whole.
+      if (!filled(groups[chosen])) return [taskItem([])];
+      return [taskItem(groups[chosen].map((node) => node.cloneNode(true)))];
+    }
+    const parts: Node[] = [];
+    const before = groups.slice(0, chosen).filter(filled);
+    const after = groups.slice(chosen + 1).filter(filled);
+    if (before.length > 0) parts.push(paragraphFor(before));
+    parts.push(taskItem(groups[chosen].map((node) => node.cloneNode(true))));
+    if (after.length > 0) parts.push(paragraphFor(after));
+    return parts;
+  }
+
+  /** Turns the preview line under the caret into a checklist item. Unlike
+      `checklistSelection` this needs no selection: clicking the toolbar with
+      the caret anywhere in the line converts that whole line. */
+  function checklistCaret(): boolean {
+    const root = readerEl;
+    if (!root || trashed || lockedView) return false;
+    const range = readerCaret();
+    if (!range) return false;
+    // The preview block the caret sits in (`p`, `ul`, `h2`, …).
+    let block: HTMLElement | null = null;
+    let node: Node | null = range.startContainer;
+    while (node && node !== root) {
+      if (node.parentNode === root && node.nodeType === Node.ELEMENT_NODE) {
+        block = node as HTMLElement;
+        break;
+      }
+      node = node.parentNode;
+    }
+    if (!block) return false;
+    const holder =
+      range.startContainer.nodeType === Node.ELEMENT_NODE
+        ? (range.startContainer as HTMLElement)
+        : range.startContainer.parentElement;
+    if (holder?.closest("li.md-task")) {
+      store.toast("السطر قائمة تحقق بالفعل");
+      return true;
+    }
+    const nodes = caretLineTasks(block, range.startContainer);
+    if (nodes.length === 0) return false;
+    const before = content;
+    for (const replacement of nodes) root.insertBefore(replacement, block);
+    block.remove();
+    content = htmlToMarkdown(root);
+    recordHistoryFrom(before);
+    // Saving now means the task page already lists the new item.
+    void saveNow();
+    refreshPreview();
+    store.toast("تحوّل السطر إلى قائمة تحقق");
     return true;
   }
 
