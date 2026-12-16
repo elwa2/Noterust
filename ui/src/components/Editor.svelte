@@ -184,10 +184,18 @@
     onClick: (event: MouseEvent) => void;
     onKey: (event: KeyboardEvent) => void;
   }
-  /** HTML files open in the rendered preview; the code stays one click away. */
+  /** HTML preview split pane: the code on one side, the live page on the other.
+      HTML files always open as code; the preview is switched on by hand. */
   let htmlPreview = false;
   let htmlPreviewUrl = "";
   let htmlTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Content the preview was last scheduled for, so a toggle does not run twice. */
+  let htmlPreviewInput = "";
+  /** The file is too big for auto refresh; the preview waits for the button. */
+  let htmlPreviewStale = false;
+  /** Per-note wrap choice; null follows the global setting. Long-line files
+      turn wrapping off so the textarea does not freeze. */
+  let wrapOverride: boolean | null = null;
   // The preview frame lives on its own origin so the app CSP cannot block
   // the page's scripts, fonts and images.
   const previewOrigin = navigator.userAgent.includes("Windows")
@@ -206,7 +214,10 @@
   const colors = ["#e8b830", "#e07a5f", "#57c785", "#4fa8e0", "#b48ce8", "#8ab4f8", "#f2a65a", null];
 
   $: note = $activeNote;
-  $: wrap = ($settings["word_wrap"] ?? "true") === "true";
+  let wrapSetting = true;
+  let wrap = true;
+  $: wrapSetting = ($settings["word_wrap"] ?? "true") === "true";
+  $: wrap = wrapOverride ?? wrapSetting;
   $: fontFamilySetting = $settings["font_family"] ?? "Cairo";
   $: fontSizeSetting = Number($settings["font_size"] ?? 16) || 16;
   $: lineHeightSetting = $settings["line_height"] ?? "1.55";
@@ -230,7 +241,7 @@
   }
   // While the preview has the caret, its DOM is the source of truth: re-rendering
   // it would throw the caret away mid-typing.
-  $: if (preview && !readerEditing) previewHtml = renderMarkdown(content, imageAssets);
+  $: if (preview && !htmlPreview && !readerEditing) previewHtml = renderMarkdown(content, imageAssets);
   $: if (!preview) {
     previewHtml = "";
     stopColorPicker();
@@ -269,9 +280,12 @@
     void previewHtml;
     void refreshReader();
   }
-  // An HTML note renders itself; the preview follows every edit.
+  // HTML notes open as code; the split preview follows edits on request.
   $: htmlCapable = isHtmlNote(note, content);
-  $: if (htmlPreview && content) scheduleHtmlPreview(content);
+  $: if (htmlPreview && content && content !== htmlPreviewInput) {
+    htmlPreviewInput = content;
+    scheduleHtmlPreview(content);
+  }
 
   $: if (note) {
     const key = `${note.id}:${passwords[note.id] ?? ""}`;
@@ -325,6 +339,12 @@
     readerEditing = false;
     sourcePeek = "";
     loadedNote = current;
+    clearTimeout(htmlTimer);
+    htmlPreview = false;
+    htmlPreviewUrl = "";
+    htmlPreviewInput = "";
+    htmlPreviewStale = false;
+    wrapOverride = null;
     if (current.isLocked) {
       clearDraft(current.id);
       const password = passwords[current.id];
@@ -367,14 +387,25 @@
       scheduleAutosave();
       store.toast("تم استرجاع مسودة غير محفوظة");
     }
-    // An HTML file opens rendered; the source stays one click away.
-    htmlPreview = isHtmlNote(current, content);
-    if (htmlPreview) {
+    // Long single lines freeze wrapped text layout, so they start unwrapped.
+    if (hasVeryLongLine(content)) {
+      wrapOverride = false;
+      if (wrapSetting) {
+        store.toast("الملف فيه أسطر طويلة جداً — تم إيقاف التفاف الأسطر لمنع التجميد");
+      }
+    }
+    // HTML files always open as code. The live page sits beside the code only
+    // when the user turns it on, so a huge page never freezes the editor on open.
+    if (isHtmlNote(current, content)) {
       preview = false;
-      void refreshHtmlPreview(content);
-    } else {
+      previewHtml = "";
       htmlPreviewUrl = "";
-      if (preview) refreshPreview();
+    } else if (preview && content.length > MARKDOWN_PREVIEW_MAX) {
+      // Rendering megabytes of Markdown would block the window; keep the code.
+      preview = false;
+      previewHtml = "";
+    } else if (preview) {
+      refreshPreview();
     }
   }
 
@@ -697,8 +728,10 @@
     }
   }
 
-  async function toggleWrap() {
-    await store.updateSetting("word_wrap", wrap ? "false" : "true");
+  function toggleWrap() {
+    // A per-note override flips from what is shown; the global setting still
+    // applies to every other note.
+    wrapOverride = !wrap;
   }
 
   async function deleteNote() {
@@ -1635,16 +1668,25 @@
   // Slash menu
   // -------------------------------------------------------------------------
 
+  /** Zero-based line number of `offset`, counted without splitting the text. */
+  function lineNumberAt(text: string, offset: number): number {
+    let line = 0;
+    for (let index = 0; index < offset; index += 1) {
+      if (text.charCodeAt(index) === 10) line += 1;
+    }
+    return line;
+  }
+
   function updateSlash() {
     const element = textarea;
     if (!element) return;
     const position = element.selectionStart ?? 0;
-    const before = content.slice(0, position);
-    const lineStart = before.lastIndexOf("\n") + 1;
-    const line = before.slice(lineStart);
+    // Only the current line is scanned: a huge file must stay cheap per key.
+    const lineStart = content.lastIndexOf("\n", position - 1) + 1;
+    const line = content.slice(lineStart, position);
     if (line.startsWith("/") && !line.includes(" ") && !line.includes("\t")) {
       slashQuery = line.slice(1);
-      const lineIndex = before.split("\n").length - 1;
+      const lineIndex = lineNumberAt(content, lineStart);
       const lineHeight = parseFloat(getComputedStyle(element).lineHeight) || 26;
       const top = Math.max(8, Math.min(lineIndex * lineHeight - element.scrollTop - 4, element.clientHeight - 320));
       slashPos = { top, left: 26 };
@@ -1684,8 +1726,9 @@
       wikiOpen = false;
       return;
     }
-    const before = content.slice(0, position);
-    const match = /\[\[([^\]\n]*)$/.exec(before);
+    const lineStart = content.lastIndexOf("\n", position - 1) + 1;
+    const line = content.slice(lineStart, position);
+    const match = /\[\[([^\]\n]*)$/.exec(line);
     if (!match) {
       wikiOpen = false;
       return;
@@ -1698,7 +1741,7 @@
       .filter((item) => item.title.toLowerCase().includes(needle))
       .slice(0, 8);
     if (wikiIndex >= wikiItems.length) wikiIndex = 0;
-    const lineIndex = before.split("\n").length - 1;
+    const lineIndex = lineNumberAt(content, lineStart);
     const lineHeight = parseFloat(getComputedStyle(element).lineHeight) || 26;
     const top = Math.max(
       8,
@@ -1712,8 +1755,8 @@
     const element = textarea;
     if (!element) return;
     const position = element.selectionStart ?? 0;
-    const before = content.slice(0, position);
-    const match = /\[\[([^\]\n]*)$/.exec(before);
+    const lineStart = content.lastIndexOf("\n", position - 1) + 1;
+    const match = /\[\[([^\]\n]*)$/.exec(content.slice(lineStart, position));
     if (!match) {
       wikiOpen = false;
       return;
@@ -1910,9 +1953,9 @@
     }
     let close = EDIT_PAIRS[key];
     if (!close && AUTO_MARKERS.has(key)) {
-      const before = content.slice(0, start);
-      const linePrefix = before.slice(before.lastIndexOf("\n") + 1);
-      if (linePrefix.trim() === "" || /\s$/.test(before)) return false;
+      const lineStart = content.lastIndexOf("\n", start - 1) + 1;
+      const linePrefix = content.slice(lineStart, start);
+      if (linePrefix.trim() === "" || /\s$/.test(linePrefix)) return false;
       close = key;
     }
     if (!close) return false;
@@ -3636,15 +3679,35 @@
     });
   }
 
-  /** True for HTML documents: they can be rendered instead of read as code. */
+  /** A single line longer than this makes wrapped text layout freeze. */
+  const LONG_LINE_MAX = 20_000;
+  /** Above this size the HTML preview waits for the refresh button. */
+  const HTML_AUTO_MAX = 400_000;
+  /** Above this size Markdown rendering is too heavy for the window. */
+  const MARKDOWN_PREVIEW_MAX = 400_000;
+
+  function hasVeryLongLine(text: string): boolean {
+    let length = 0;
+    for (let index = 0; index < text.length; index += 1) {
+      if (text.charCodeAt(index) === 10) length = 0;
+      else {
+        length += 1;
+        if (length > LONG_LINE_MAX) return true;
+      }
+    }
+    return false;
+  }
+
+  /** True for HTML documents: they can be previewed beside the code. */
   function isHtmlNote(current: Note | null, text: string): boolean {
     const path = current?.sourcePath ?? "";
     if (/\.html?$/i.test(path)) return true;
-    return /^\s*(<!doctype\s+html|<html[\s>])/i.test(text);
+    return /^\s*(<!doctype\s+html|<html[\s>])/i.test(text.slice(0, 256));
   }
 
   /** Sends the note text to the preview frame and reloads it. */
   async function refreshHtmlPreview(text: string) {
+    htmlPreviewStale = false;
     try {
       await api.setHtmlPreview(text);
       htmlPreviewUrl = previewFrameUrl(text, previewOrigin);
@@ -3653,17 +3716,34 @@
     }
   }
 
-  /** Re-renders the HTML preview shortly after the last edit. */
+  /** Re-renders the HTML preview shortly after the last edit. Huge files are
+      left to the refresh button so typing stays smooth. */
   function scheduleHtmlPreview(text: string) {
     clearTimeout(htmlTimer);
-    htmlTimer = setTimeout(() => void refreshHtmlPreview(text), 600);
+    if (text.length > HTML_AUTO_MAX) {
+      htmlPreviewStale = true;
+      return;
+    }
+    htmlTimer = setTimeout(() => {
+      if (htmlPreview && htmlPreviewInput === text) void refreshHtmlPreview(text);
+    }, 800);
   }
 
-  /** Switches between the rendered page and the HTML source. */
+  /** Switches the side-by-side HTML preview on or off. */
   function toggleHtmlPreview() {
+    if (!htmlCapable) return;
+    clearTimeout(htmlTimer);
     htmlPreview = !htmlPreview;
-    if (htmlPreview) void refreshHtmlPreview(content);
-    else htmlPreviewUrl = "";
+    if (htmlPreview) {
+      closePopovers();
+      htmlPreviewInput = content;
+      htmlPreviewStale = false;
+      void refreshHtmlPreview(content);
+    } else {
+      htmlPreviewUrl = "";
+      htmlPreviewInput = "";
+      void tick().then(() => textarea?.focus());
+    }
   }
 
   /** Rotated images are painted turned, so their box height follows the width. */
@@ -3910,12 +3990,19 @@
   }
 
   function togglePreview() {
+    // HTML notes preview beside the code, never as rendered Markdown.
+    if (htmlCapable) {
+      toggleHtmlPreview();
+      return;
+    }
+    if (!preview && content.length > MARKDOWN_PREVIEW_MAX) {
+      store.toast("النص كبير جداً لمعاينة Markdown — أكمل في وضع الكود", "error");
+      return;
+    }
     preview = !preview;
     savePreviewChoice(preview);
     closePopovers();
     readerEditing = false;
-    // The rendered page and the Markdown preview cannot share the same pane.
-    if (preview) htmlPreview = false;
     if (preview) {
       previewHtml = renderMarkdown(content, imageAssets);
       void tick().then(refreshReader);
@@ -4095,20 +4182,24 @@
         <button
           class="icon-btn"
           class:active={htmlPreview}
-          title={htmlPreview ? "عرض كود HTML" : "معاينة HTML"}
+          title={htmlPreview ? "إخفاء معاينة HTML" : "معاينة HTML جنب الكود"}
           on:click={toggleHtmlPreview}
           ><Icon name={htmlPreview ? "code" : "html"} /></button
         >
       {/if}
-      {#if !htmlPreview}
-              <button
+      <button
         class="icon-btn"
-        class:active={preview}
-        title={preview ? "تحرير النص (Ctrl+E)" : "معاينة Markdown منسّقة (Ctrl+E)"}
+        class:active={htmlCapable ? htmlPreview : preview}
+        title={htmlCapable
+          ? htmlPreview
+            ? "إخفاء معاينة HTML"
+            : "معاينة HTML جنب الكود (Ctrl+E)"
+          : preview
+            ? "تحرير النص (Ctrl+E)"
+            : "معاينة Markdown منسّقة (Ctrl+E)"}
         on:click={togglePreview}
-        >{preview ? "✎" : "👁"}</button
+        >{htmlCapable ? "🌐" : preview ? "✎" : "👁"}</button
       >
-      {/if}
       <button
         class="icon-btn"
         class:active={focusMode}
@@ -4336,22 +4427,8 @@
         </div>
       {/if}
 
-      <div class="body">
-        {#if htmlPreview}
-          <div class="html-preview">
-            <iframe
-              title="معاينة HTML"
-              sandbox="allow-scripts allow-same-origin allow-modals allow-forms allow-popups allow-downloads"
-              src={htmlPreviewUrl}
-            ></iframe>
-            <div class="html-preview-foot">
-              <span class="muted">الصفحة تعمل في إطار معزول — أي تعديل على الكود يُحفظ في الملف الأصلي.</span>
-              <span class="spacer"></span>
-              <button class="btn small ghost" on:click={() => void refreshHtmlPreview(content)}>تحديث المعاينة</button>
-              <button class="btn small" on:click={toggleHtmlPreview}>عرض الكود</button>
-            </div>
-          </div>
-        {:else if preview}
+      <div class="body" class:split={htmlPreview}>
+        {#if preview && !htmlPreview}
           <div
             class="reader scroll"
             class:auto-dir={directionAttr === "auto"}
@@ -4449,6 +4526,30 @@
               {/if}
             </div>
           {/if}
+        {/if}
+        {#if htmlPreview}
+          <div class="html-preview">
+            {#if htmlPreviewUrl}
+              <iframe
+                title="معاينة HTML"
+                sandbox="allow-scripts allow-same-origin allow-modals allow-forms allow-popups allow-downloads"
+                src={htmlPreviewUrl}
+              ></iframe>
+            {:else}
+              <div class="html-preview-wait">جارٍ تحضير المعاينة…</div>
+            {/if}
+            <div class="html-preview-foot">
+              <span class="muted">
+                {#if htmlPreviewStale}
+                  الملف كبير — التحديث التلقائي متوقف. اضغط «تحديث المعاينة» بعد تعديل الكود.
+                {:else}
+                  المعاينة تعمل في إطار معزول جنب الكود.
+                {/if}
+              </span>
+              <span class="spacer"></span>
+              <button class="btn small" on:click={() => void refreshHtmlPreview(content)}>تحديث المعاينة</button>
+            </div>
+          </div>
         {/if}
         {#if preview && sourcePeek}
           <div class="source-peek" dir="auto" aria-hidden="true">
@@ -4947,14 +5048,48 @@
     background: var(--bg);
   }
 
-  /* Rendered HTML file: the page runs in an isolated frame, the source
-     stays in the editor next to it. */
+  /* Rendered HTML file: the page runs in an isolated frame beside the code. */
+  .body.split .text {
+    flex: 1 1 50%;
+    width: auto;
+    min-width: 0;
+    border-inline-end: 1px solid var(--border);
+  }
+
   .html-preview {
-    flex: 1;
+    flex: 1 1 50%;
+    min-width: 0;
     min-height: 0;
     display: flex;
     flex-direction: column;
     background: var(--bg);
+  }
+
+  .html-preview-wait {
+    flex: 1;
+    display: grid;
+    place-items: center;
+    color: var(--text-faint);
+    font-size: 0.86em;
+    padding: 20px;
+  }
+
+  @media (max-width: 900px) {
+    .body.split {
+      flex-direction: column;
+    }
+
+    .body.split .text {
+      flex: 1 1 50%;
+      width: 100%;
+      border-inline-end: 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .body.split .html-preview {
+      flex: 1 1 50%;
+      width: 100%;
+    }
   }
 
   .html-preview iframe {
