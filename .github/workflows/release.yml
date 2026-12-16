@@ -58,6 +58,24 @@ jobs:
       - name: Install Tauri CLI
         run: npm install --global @tauri-apps/cli@^2
 
+      # Lints every target. Warnings are shown in the log but do not fail the
+      # build yet; add `-D warnings` once the log is clean.
+      - name: Run Rust clippy
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
+        run: |
+          rustup component add clippy --toolchain stable-x86_64-pc-windows-gnu
+          cargo clippy --workspace --all-targets --verbose
+
+      # Runs the workspace unit tests (core, db, fileio, crypto, search and the
+      # Tauri crate). Fails the build before anything is bundled if a test fails.
+      - name: Run Rust tests
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
+        run: cargo test --workspace --verbose
+
       # rust-toolchain.toml names the "stable" channel, which rustup resolves to
       # its own MSVC host no matter what the default toolchain is, so the host
       # is forced through the environment instead.
