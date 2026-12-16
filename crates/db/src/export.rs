@@ -108,11 +108,26 @@ pub fn collect(conn: &Connection) -> Result<ExportBundle> {
     };
 
     let mut notes = notes;
-    for note in &mut notes {
-        note.tags = crate::tags::for_note(conn, note.id)?
-            .into_iter()
-            .map(|tag| tag.name)
-            .collect();
+    // One query for every note's tags instead of one query per note.
+    {
+        let mut statement = conn.prepare(
+            "SELECT nt.note_id, t.name FROM note_tags nt JOIN tags t ON t.id = nt.tag_id
+             ORDER BY t.name COLLATE NOCASE",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut map: std::collections::HashMap<i64, Vec<String>> =
+            std::collections::HashMap::new();
+        for row in rows {
+            let (note_id, name) = row?;
+            map.entry(note_id).or_default().push(name);
+        }
+        for note in &mut notes {
+            if let Some(tags) = map.remove(&note.id) {
+                note.tags = tags;
+            }
+        }
     }
 
     let tasks = crate::tasks::list(conn, true)?;
@@ -220,10 +235,11 @@ pub fn import_json(conn: &mut Connection, json: &str) -> Result<ImportStats> {
     let now = now_millis();
 
     let mut folder_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
-    // Insert parents before children (the export is sorted by sort order, which
-    // keeps parents first in practice); repeat passes to be safe.
+    // Insert parents before children. Repeat passes until every folder that has
+    // a parent in the bundle is placed, whatever the original order was.
     let mut pending: Vec<&Folder> = bundle.folders.iter().collect();
-    for _ in 0..3 {
+    while !pending.is_empty() {
+        let before = pending.len();
         let mut remaining = Vec::new();
         for folder in pending {
             let parent_ready = folder
@@ -255,15 +271,44 @@ pub fn import_json(conn: &mut Connection, json: &str) -> Result<ImportStats> {
         if remaining.is_empty() {
             break;
         }
+        if remaining.len() == before {
+            // No folder in the remaining set has a parent that can be placed:
+            // attach them to the root instead of dropping them silently.
+            for folder in remaining {
+                transaction.execute(
+                    "INSERT INTO folders(parent_id, name, icon, color, sort_order, created_at)
+                     VALUES (NULL, ?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        folder.name,
+                        folder.icon,
+                        folder.color,
+                        folder.sort_order,
+                        folder.created_at
+                    ],
+                )?;
+                folder_map.insert(folder.id, transaction.last_insert_rowid());
+                stats.folders += 1;
+            }
+            break;
+        }
         pending = remaining;
     }
 
     for note in &bundle.notes {
         let folder_id = note.folder_id.and_then(|id| folder_map.get(&id).copied());
+        let (preview_text, words) = if note.is_locked {
+            (String::new(), 0)
+        } else {
+            (
+                noterust_core::preview(&note.content),
+                noterust_core::counts(&note.content).words,
+            )
+        };
         transaction.execute(
             "INSERT INTO notes(folder_id, title, content, is_pinned, is_archived, is_locked, color,
-                               direction, search_title, search_body, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                               direction, preview, word_count, search_title, search_body,
+                               created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 folder_id,
                 note.title,
@@ -273,6 +318,8 @@ pub fn import_json(conn: &mut Connection, json: &str) -> Result<ImportStats> {
                 note.is_locked as i64,
                 note.color,
                 note.direction,
+                preview_text,
+                words,
                 normalize_arabic(&note.title),
                 if note.is_locked {
                     String::new()
@@ -290,6 +337,10 @@ pub fn import_json(conn: &mut Connection, json: &str) -> Result<ImportStats> {
                 "INSERT OR IGNORE INTO note_tags(note_id, tag_id) VALUES (?1, ?2)",
                 params![new_id, tag.id],
             )?;
+        }
+        // Checklist tasks are skipped above; rebuild them from the body.
+        if !note.is_locked {
+            crate::tasks::sync_from_checklist(&transaction, new_id, &note.content)?;
         }
         stats.notes += 1;
     }
@@ -364,13 +415,15 @@ pub fn import_text_note(
     let now = now_millis();
     conn.execute(
         "INSERT INTO notes(folder_id, title, content, source_path, encoding, line_ending,
-                           search_title, search_body, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'UTF-8', 'LF', ?5, ?6, ?7, ?7)",
+                           preview, word_count, search_title, search_body, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'UTF-8', 'LF', ?5, ?6, ?7, ?8, ?9, ?9)",
         params![
             folder_id,
             title,
             content,
             source_path,
+            noterust_core::preview(content),
+            noterust_core::counts(content).words,
             normalize_arabic(title),
             normalize_arabic(content),
             now
@@ -426,6 +479,44 @@ mod tests {
             .expect("import");
         assert_eq!(note.title, "ملف مستورد");
         assert_eq!(note.source_path.as_deref(), Some("C:/a.txt"));
+    }
+
+    #[test]
+    fn import_rebuilds_checklist_tasks_and_deep_folders() {
+        let dir = tempfile::tempdir().expect("dir");
+        let source = Db::open(&dir.path().join("src.db")).expect("db");
+        let note = crate::notes::create(source.conn(), None).expect("note");
+        crate::notes::update_content(source.conn(), note.id, "- [ ] مهمة مستوردة")
+            .expect("update");
+        let json = to_json(source.conn()).expect("json");
+
+        // Reorder folders so a child appears before its parent and add depth 4.
+        let mut bundle: ExportBundle = serde_json::from_str(&json).expect("bundle");
+        for (index, folder) in bundle.folders.iter_mut().enumerate() {
+            folder.id = 100 + index as i64;
+            folder.parent_id = None;
+        }
+        bundle.folders.clear();
+        for depth in 0..4i64 {
+            bundle.folders.push(Folder {
+                id: 100 + depth,
+                parent_id: if depth == 0 { None } else { Some(100 + depth - 1) },
+                name: format!("مجلد {depth}"),
+                icon: "📁".into(),
+                color: "#fff".into(),
+                sort_order: 0,
+                created_at: 0,
+            });
+        }
+        bundle.folders.reverse(); // children first
+        let json = serde_json::to_string(&bundle).expect("encode");
+
+        let mut target = Db::open(&dir.path().join("dst.db")).expect("db2");
+        let stats = import_json(target.conn_mut(), &json).expect("import");
+        assert_eq!(stats.folders, 4, "no folder may be dropped");
+        let tasks = crate::tasks::list(target.conn(), true).expect("tasks");
+        assert_eq!(tasks.len(), 1, "checklist task must be rebuilt");
+        assert_eq!(tasks[0].title, "مهمة مستوردة");
     }
 
     #[test]

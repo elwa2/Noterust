@@ -1,6 +1,6 @@
 //! Income/expense tracking.
 
-use chrono::{Datelike, Local, TimeZone};
+use chrono::{Local, TimeZone};
 use noterust_core::{
     now_millis, Category, CategoryTotal, DayTotal, MonthlySummary, TransactionItem,
 };
@@ -221,11 +221,17 @@ pub fn monthly_summary(conn: &Connection, year: i32, month: u32) -> Result<Month
         rows
     };
 
-    let mut by_day: Vec<DayTotal> = Vec::new();
+    // Group by local calendar day in SQL so the Rust side only sees one row
+    // per day and kind, not one row per distinct timestamp.
+    let mut by_day_map: std::collections::BTreeMap<u32, DayTotal> =
+        std::collections::BTreeMap::new();
     {
         let mut statement = conn.prepare(
-            "SELECT occurred_at, kind, SUM(amount_minor) FROM transactions
-             WHERE occurred_at >= ?1 AND occurred_at < ?2 GROUP BY occurred_at, kind",
+            "SELECT CAST(strftime('%d', occurred_at / 1000, 'unixepoch', 'localtime') AS INTEGER) AS day,
+                    kind, SUM(amount_minor)
+             FROM transactions
+             WHERE occurred_at >= ?1 AND occurred_at < ?2
+             GROUP BY day, kind",
         )?;
         let rows = statement.query_map(params![from, to], |row| {
             Ok((
@@ -235,29 +241,24 @@ pub fn monthly_summary(conn: &Connection, year: i32, month: u32) -> Result<Month
             ))
         })?;
         for row in rows {
-            let (at, kind, total) = row?;
-            let Some(dt) = chrono::DateTime::from_timestamp_millis(at) else {
+            let (day, kind, total) = row?;
+            if !(1..=31).contains(&day) {
                 continue;
-            };
-            let day = dt.with_timezone(&Local).day();
-            let entry = by_day.iter_mut().find(|item| item.day == day);
-            match (entry, kind.as_str()) {
-                (Some(entry), "income") => entry.income_minor += total,
-                (Some(entry), _) => entry.expense_minor += total,
-                (None, "income") => by_day.push(DayTotal {
-                    day,
-                    income_minor: total,
-                    expense_minor: 0,
-                }),
-                (None, _) => by_day.push(DayTotal {
-                    day,
-                    income_minor: 0,
-                    expense_minor: total,
-                }),
+            }
+            let day = day as u32;
+            let entry = by_day_map.entry(day).or_insert(DayTotal {
+                day,
+                income_minor: 0,
+                expense_minor: 0,
+            });
+            if kind == "income" {
+                entry.income_minor += total;
+            } else {
+                entry.expense_minor += total;
             }
         }
     }
-    by_day.sort_by_key(|item| item.day);
+    let by_day: Vec<DayTotal> = by_day_map.into_values().collect();
 
     let currency = conn
         .query_row(
@@ -279,6 +280,21 @@ pub fn monthly_summary(conn: &Connection, year: i32, month: u32) -> Result<Month
     })
 }
 
+/// Quotes one CSV field when needed, and neutralises values that a spreadsheet
+/// would otherwise treat as a formula.
+fn csv_field(value: &str) -> String {
+    let guarded = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    };
+    if guarded.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
+    }
+}
+
 /// Exports transactions of a month as CSV (UTF-8 with BOM for Excel).
 pub fn export_csv(conn: &Connection, from: i64, to: i64) -> Result<String> {
     let rows = list_transactions(conn, from, to, None)?;
@@ -293,11 +309,11 @@ pub fn export_csv(conn: &Connection, from: i64, to: i64) -> Result<String> {
             "مصروف"
         };
         let amount = format!("{:.2}", row.amount_minor as f64 / 100.0);
-        let note = row.note.unwrap_or_default().replace(',', "،");
+        let note = csv_field(&row.note.unwrap_or_default());
+        let category = csv_field(&row.category_name.unwrap_or_else(|| "غير مصنف".into()));
+        let currency = csv_field(&row.currency);
         csv.push_str(&format!(
-            "{date},{kind},{amount},{},{},{note}\n",
-            row.currency,
-            row.category_name.unwrap_or_else(|| "غير مصنف".into())
+            "{date},{kind},{amount},{currency},{category},{note}\n"
         ));
     }
     Ok(csv)
@@ -360,6 +376,21 @@ mod tests {
         let csv = export_csv(db.conn(), from, to).expect("csv");
         assert!(csv.starts_with('\u{feff}'));
         assert!(csv.lines().count() >= 2);
+    }
+
+    #[test]
+    fn csv_escapes_commas_quotes_and_formulas() {
+        let db = Db::open_in_memory().expect("db");
+        let mut with_note = draft("expense", 100);
+        with_note.note = Some("قهوة, \"سادة\"\nسطر".into());
+        add_transaction(db.conn(), &with_note).expect("add");
+        let mut formula = draft("expense", 100);
+        formula.note = Some("=SUM(A1)".into());
+        add_transaction(db.conn(), &formula).expect("add");
+        let (from, to) = month_range(2026, 11);
+        let csv = export_csv(db.conn(), from, to).expect("csv");
+        assert!(csv.contains("\"قهوة, \"\"سادة\"\"\nسطر\""), "{csv}");
+        assert!(csv.contains("'=SUM(A1)"), "{csv}");
     }
 
     #[test]

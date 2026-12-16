@@ -46,17 +46,24 @@ pub fn snapshot(conn: &Connection, note: &Note) -> Result<()> {
 }
 
 /// All versions of a note, newest first.
+///
+/// The body of a locked note is never returned: history must not bypass the
+/// lock. An old database that still holds plain-text snapshots of a locked
+/// note therefore shows empty entries until the note is unlocked.
 pub fn list(conn: &Connection, note_id: i64) -> Result<Vec<NoteVersion>> {
     let mut statement = conn.prepare(
-        "SELECT id, note_id, content, title, saved_at FROM note_versions
-         WHERE note_id = ?1 ORDER BY saved_at DESC",
+        "SELECT v.id, v.note_id, v.content, v.title, v.saved_at, n.is_locked
+         FROM note_versions v JOIN notes n ON n.id = v.note_id
+         WHERE v.note_id = ?1 ORDER BY v.saved_at DESC",
     )?;
     let versions = statement
         .query_map(params![note_id], |row| {
+            let locked = row.get::<_, i64>(5)? != 0;
+            let content: String = row.get(2)?;
             Ok(NoteVersion {
                 id: row.get(0)?,
                 note_id: row.get(1)?,
-                content: row.get(2)?,
+                content: if locked { String::new() } else { content },
                 title: row.get(3)?,
                 saved_at: row.get(4)?,
             })
@@ -73,8 +80,15 @@ pub fn restore(conn: &Connection, version_id: i64) -> Result<i64> {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let current = crate::notes::get(conn, note_id)?;
-    snapshot(conn, &current)?;
-    crate::notes::update_content(conn, note_id, &content)?;
+    if current.is_locked {
+        return Err(crate::DbError::Core(noterust_core::CoreError::Invalid(
+            "الملاحظة مقفلة، افتح القفل أولاً".into(),
+        )));
+    }
+    let tx = conn.unchecked_transaction()?;
+    snapshot(&tx, &current)?;
+    crate::notes::update_content_inner(&tx, note_id, &content)?;
+    tx.commit()?;
     Ok(note_id)
 }
 
@@ -106,6 +120,25 @@ mod tests {
         restore(db.conn(), oldest.id).expect("restore");
         let restored = crate::notes::get(db.conn(), note.id).expect("get");
         assert_eq!(restored.content, "الإصدار الأول");
+    }
+
+    #[test]
+    fn locked_note_hides_and_clears_versions() {
+        let db = Db::open_in_memory().expect("db");
+        let note = crate::notes::create(db.conn(), None).expect("note");
+        crate::notes::update_content(db.conn(), note.id, "سري أول").expect("update");
+        db.conn()
+            .execute("UPDATE note_versions SET saved_at = saved_at - 120000", [])
+            .expect("age");
+        crate::notes::update_content(db.conn(), note.id, "سري ثانٍ").expect("update");
+        assert!(!list(db.conn(), note.id).expect("list").is_empty());
+        let old_version = list(db.conn(), note.id).expect("list").remove(0).id;
+
+        crate::notes::lock(db.conn(), note.id, "pass").expect("lock");
+        // Locking deletes earlier plain-text snapshots.
+        assert!(list(db.conn(), note.id).expect("list").is_empty());
+        // Restoring an old snapshot of a locked note is refused.
+        assert!(restore(db.conn(), old_version).is_err());
     }
 
     #[test]

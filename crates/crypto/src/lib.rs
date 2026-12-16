@@ -57,16 +57,15 @@ pub fn encrypt(plaintext: &str, password: &str) -> Result<String, CryptoError> {
     let mut key = derive_key(password, &salt)?;
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let ciphertext = cipher
-        .encrypt(
-            nonce,
-            Payload {
-                msg: plaintext.as_bytes(),
-                aad: PREFIX.as_bytes(),
-            },
-        )
-        .map_err(|_| CryptoError::Encrypt)?;
+    let encrypted = cipher.encrypt(
+        nonce,
+        Payload {
+            msg: plaintext.as_bytes(),
+            aad: PREFIX.as_bytes(),
+        },
+    );
     key.zeroize();
+    let ciphertext = encrypted.map_err(|_| CryptoError::Encrypt)?;
 
     let mut blob = Vec::with_capacity(SALT_LEN + NONCE_LEN + ciphertext.len());
     blob.extend_from_slice(&salt);
@@ -88,23 +87,91 @@ pub fn decrypt(blob: &str, password: &str) -> Result<String, CryptoError> {
     let mut key = derive_key(password, salt)?;
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
     let nonce = Nonce::from_slice(nonce_bytes);
-    let plaintext = cipher
+    let decrypted = cipher.decrypt(
+        nonce,
+        Payload {
+            msg: ciphertext,
+            aad: PREFIX.as_bytes(),
+        },
+    );
+    key.zeroize();
+    let plaintext = decrypted.map_err(|_| CryptoError::InvalidPassword)?;
+
+    String::from_utf8(plaintext).map_err(|_| CryptoError::Malformed)
+}
+
+/// Checks `password` against `old_blob` and encrypts `plaintext` with the same
+/// key, deriving the key only once.
+///
+/// The returned blob keeps the old salt, so it decrypts with the same password
+/// through [`decrypt`]. A fresh nonce is always generated.
+pub fn verify_and_encrypt(
+    old_blob: &str,
+    password: &str,
+    plaintext: &str,
+) -> Result<String, CryptoError> {
+    if password.is_empty() {
+        return Err(CryptoError::Kdf("كلمة المرور فارغة".into()));
+    }
+    let payload = old_blob.strip_prefix(PREFIX).ok_or(CryptoError::Malformed)?;
+    let raw = BASE64.decode(payload).map_err(|_| CryptoError::Base64)?;
+    if raw.len() <= SALT_LEN + NONCE_LEN {
+        return Err(CryptoError::Malformed);
+    }
+    let (salt, rest) = raw.split_at(SALT_LEN);
+    let (nonce_bytes, ciphertext) = rest.split_at(NONCE_LEN);
+
+    let mut key = derive_key(password, salt)?;
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key));
+    let verified = cipher
         .decrypt(
-            nonce,
+            Nonce::from_slice(nonce_bytes),
             Payload {
                 msg: ciphertext,
                 aad: PREFIX.as_bytes(),
             },
         )
-        .map_err(|_| CryptoError::InvalidPassword)?;
+        .is_ok();
+    if !verified {
+        key.zeroize();
+        return Err(CryptoError::InvalidPassword);
+    }
+    let mut new_nonce = [0u8; NONCE_LEN];
+    rand::rng().fill_bytes(&mut new_nonce);
+    let encrypted = cipher.encrypt(
+        Nonce::from_slice(&new_nonce),
+        Payload {
+            msg: plaintext.as_bytes(),
+            aad: PREFIX.as_bytes(),
+        },
+    );
     key.zeroize();
+    let new_ciphertext = encrypted.map_err(|_| CryptoError::Encrypt)?;
 
-    String::from_utf8(plaintext).map_err(|_| CryptoError::Malformed)
+    let mut blob = Vec::with_capacity(SALT_LEN + NONCE_LEN + new_ciphertext.len());
+    blob.extend_from_slice(salt);
+    blob.extend_from_slice(&new_nonce);
+    blob.extend_from_slice(&new_ciphertext);
+    Ok(format!("{PREFIX}{}", BASE64.encode(blob)))
 }
 
 /// True when the value stored for a note is an encrypted blob.
 pub fn is_encrypted(value: &str) -> bool {
     value.starts_with(PREFIX)
+}
+
+/// Encodes bytes as standard Base64 with padding (used for pasted images).
+pub fn encode_base64(bytes: &[u8]) -> String {
+    BASE64.encode(bytes)
+}
+
+/// Decodes standard Base64, ignoring whitespace.
+pub fn decode_base64(text: &str) -> Result<Vec<u8>, CryptoError> {
+    let cleaned: String = text
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace())
+        .collect();
+    BASE64.decode(cleaned).map_err(|_| CryptoError::Base64)
 }
 
 #[cfg(test)]
@@ -158,5 +225,30 @@ mod tests {
     #[test]
     fn empty_password_is_rejected() {
         assert!(encrypt("x", "").is_err());
+    }
+
+    #[test]
+    fn base64_helpers_round_trip_and_ignore_whitespace() {
+        for sample in [b"".as_slice(), b"a", b"ab", b"abc", b"image \x00\xff\x10"] {
+            let text = encode_base64(sample);
+            assert_eq!(decode_base64(&text).expect("decode"), sample);
+        }
+        assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
+        assert_eq!(decode_base64("aGVs\nbG8=").expect("decode"), b"hello");
+        assert!(decode_base64("not base64!").is_err());
+    }
+
+    #[test]
+    fn verify_and_encrypt_reencrypts_with_one_key() {
+        let old = encrypt("first", "pass").expect("encrypt");
+        let new = verify_and_encrypt(&old, "pass", "second").expect("reencrypt");
+        assert!(is_encrypted(&new));
+        assert_ne!(new, old);
+        assert_eq!(decrypt(&new, "pass").expect("decrypt"), "second");
+        assert!(matches!(
+            verify_and_encrypt(&old, "wrong", "x"),
+            Err(CryptoError::InvalidPassword)
+        ));
+        assert!(verify_and_encrypt("garbage", "pass", "x").is_err());
     }
 }

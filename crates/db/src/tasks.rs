@@ -170,21 +170,26 @@ pub fn set_done(conn: &Connection, id: i64, done: bool) -> Result<TaskItem> {
         }
     }
     let completed_at = if done { Some(now_millis()) } else { None };
-    conn.execute(
+    // One transaction keeps the task row and the checklist line in the note
+    // together: a failed write can no longer leave them contradicting each other.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "UPDATE tasks SET is_done = ?1, completed_at = ?2 WHERE id = ?3",
         params![done as i64, completed_at, id],
     )?;
     // Keep the checklist line in the note in sync when the task came from one.
     if task.from_checklist {
         if let Some(note_id) = task.note_id {
-            let note = crate::notes::get(conn, note_id)?;
+            let note = crate::notes::get(&tx, note_id)?;
             let updated = toggle_checklist_line(&note.content, &task.title, done);
             if updated != note.content {
-                crate::notes::update_content(conn, note_id, &updated)?;
+                crate::notes::update_content_inner(&tx, note_id, &updated)?;
             }
         }
     }
-    get(conn, id)
+    let updated_task = get(&tx, id)?;
+    tx.commit()?;
+    Ok(updated_task)
 }
 
 fn toggle_checklist_line(content: &str, title: &str, done: bool) -> String {
@@ -239,7 +244,12 @@ pub fn sync_from_checklist(conn: &Connection, note_id: i64, content: &str) -> Re
     let items = extract_checklist(content);
     let mut kept: Vec<i64> = Vec::new();
     for item in items {
-        if let Some((id, _, done)) = existing.iter().find(|(_, title, _)| title == &item.text) {
+        // A title may appear more than once in a note; each matching row is used
+        // once, in order, so duplicate lines keep one task each.
+        if let Some((id, _, done)) = existing
+            .iter()
+            .find(|(id, title, _)| title == &item.text && !kept.contains(id))
+        {
             kept.push(*id);
             let is_done = if item.done { 1 } else { 0 };
             if *done != is_done {
@@ -309,6 +319,19 @@ mod tests {
         let tasks = list(db.conn(), true).expect("list");
         assert_eq!(tasks.len(), 2);
         assert!(tasks.iter().all(|task| task.from_checklist));
+    }
+
+    #[test]
+    fn duplicate_checklist_lines_keep_one_task_each() {
+        let db = Db::open_in_memory().expect("db");
+        let note = crate::notes::create(db.conn(), None).expect("note");
+        crate::notes::update_content(db.conn(), note.id, "- [ ] مهمة\n- [ ] مهمة").expect("update");
+        let tasks = list(db.conn(), true).expect("list");
+        assert_eq!(tasks.len(), 2);
+        // Editing something else must not collapse or duplicate the two tasks.
+        crate::notes::update_content(db.conn(), note.id, "- [ ] مهمة\n- [ ] مهمة\nنص جديد")
+            .expect("update");
+        assert_eq!(list(db.conn(), true).expect("list").len(), 2);
     }
 
     #[test]

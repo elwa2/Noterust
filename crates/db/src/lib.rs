@@ -93,6 +93,7 @@ impl Db {
         };
         db.configure()?;
         migrations::run(&mut db.conn)?;
+        backfill_summaries(&db.conn)?;
         Ok(db)
     }
 
@@ -102,6 +103,7 @@ impl Db {
         let mut db = Self { conn, path: None };
         db.configure()?;
         migrations::run(&mut db.conn)?;
+        backfill_summaries(&db.conn)?;
         Ok(db)
     }
 
@@ -181,10 +183,40 @@ pub(crate) const NOTE_COLUMNS: &str = "n.id, n.folder_id, n.title, n.content, n.
      n.is_pinned, n.is_archived, n.is_locked, n.color, n.direction, n.source_path, n.encoding, \
      n.line_ending, n.created_at, n.updated_at, n.deleted_at";
 
-/// Columns selected for a note summary.
+/// Columns selected for a note summary. The body is not read here any more:
+/// `preview` and `word_count` are stored on the row when a note is saved.
 pub(crate) const SUMMARY_COLUMNS: &str =
-    "n.id, n.folder_id, n.title, n.content, n.is_pinned, n.is_locked, n.is_archived, n.color, \
-     n.created_at, n.updated_at";
+    "n.id, n.folder_id, n.title, n.preview, n.is_pinned, n.is_locked, n.is_archived, n.color, \
+     n.created_at, n.updated_at, n.word_count";
+
+/// Fills `preview` and `word_count` for rows written before these columns
+/// existed (or by an older backup that was just restored).
+pub(crate) fn backfill_summaries(conn: &Connection) -> Result<()> {
+    let rows: Vec<(i64, String, i64)> = {
+        let mut statement = conn.prepare(
+            "SELECT id, content, is_locked FROM notes WHERE word_count < 0",
+        )?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (id, content, locked) in rows {
+        let (preview, words) = if locked != 0 {
+            (String::new(), 0)
+        } else {
+            (
+                noterust_core::preview(&content),
+                noterust_core::counts(&content).words,
+            )
+        };
+        conn.execute(
+            "UPDATE notes SET preview = ?1, word_count = ?2 WHERE id = ?3",
+            rusqlite::params![preview, words, id],
+        )?;
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

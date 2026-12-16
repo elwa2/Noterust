@@ -50,4 +50,25 @@ impl DbHandle {
             .map_err(|_| "توقف خيط قاعدة البيانات".to_string())?
             .map_err(|err| err.to_string())
     }
+
+    /// Same as [`DbHandle::call`], but waits asynchronously: the calling task
+    /// is suspended instead of holding a blocking-pool thread just to wait.
+    pub async fn call_async<T, F>(&self, f: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Db) -> Result<T, DbError> + Send + 'static,
+    {
+        let (reply_tx, mut reply_rx) = tauri::async_runtime::channel(1);
+        self.sender
+            .send(Box::new(move |db: &mut Db| {
+                // Runs on the database worker thread, never inside an async task.
+                let _ = reply_tx.blocking_send(f(db));
+            }))
+            .map_err(|_| "تعذر الوصول إلى قاعدة البيانات".to_string())?;
+        reply_rx
+            .recv()
+            .await
+            .ok_or_else(|| "توقف خيط قاعدة البيانات".to_string())?
+            .map_err(|err| err.to_string())
+    }
 }

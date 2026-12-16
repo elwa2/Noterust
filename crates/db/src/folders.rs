@@ -189,12 +189,14 @@ pub fn reorder(conn: &Connection, id: i64, new_index: i64) -> Result<()> {
     let moved = order.remove(position);
     order.insert(target, moved);
 
+    let tx = conn.unchecked_transaction()?;
     for (index, folder_id) in order.iter().enumerate() {
-        conn.execute(
+        tx.execute(
             "UPDATE folders SET sort_order = ?1 WHERE id = ?2",
             params![index as i64, folder_id],
         )?;
     }
+    tx.commit()?;
     Ok(())
 }
 

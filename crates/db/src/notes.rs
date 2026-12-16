@@ -18,8 +18,8 @@ pub fn create(conn: &Connection, folder_id: Option<i64>) -> Result<Note> {
     }
     let now = now_millis();
     conn.execute(
-        "INSERT INTO notes(folder_id, title, content, created_at, updated_at)
-         VALUES (?1, '', '', ?2, ?2)",
+        "INSERT INTO notes(folder_id, title, content, preview, word_count, created_at, updated_at)
+         VALUES (?1, '', '', '', 0, ?2, ?2)",
         params![folder_id, now],
     )?;
     get(conn, conn.last_insert_rowid())
@@ -64,7 +64,19 @@ fn refresh_search(conn: &Connection, id: i64, title: &str, content: &str) -> Res
 }
 
 /// Replaces the body of a note and refreshes derived data.
+///
+/// Runs inside one transaction so the body, its version snapshot, the search
+/// columns and the checklist tasks can never drift apart on an error.
 pub fn update_content(conn: &Connection, id: i64, content: &str) -> Result<Note> {
+    let tx = conn.unchecked_transaction()?;
+    let note = update_content_inner(&tx, id, content)?;
+    tx.commit()?;
+    Ok(note)
+}
+
+/// Same as [`update_content`] without opening a transaction, for callers that
+/// already hold one.
+pub(crate) fn update_content_inner(conn: &Connection, id: i64, content: &str) -> Result<Note> {
     let existing = get(conn, id)?;
     if existing.is_locked {
         return Err(DbError::Core(noterust_core::CoreError::Invalid(
@@ -80,9 +92,11 @@ pub fn update_content(conn: &Connection, id: i64, content: &str) -> Result<Note>
     }
 
     let title = derive_title(content);
+    let summary = preview(content);
+    let words = counts(content).words;
     conn.execute(
-        "UPDATE notes SET content = ?1, title = ?2, updated_at = ?3 WHERE id = ?4",
-        params![content, title, now_millis(), id],
+        "UPDATE notes SET content = ?1, title = ?2, preview = ?3, word_count = ?4, updated_at = ?5 WHERE id = ?6",
+        params![content, title, summary, words, now_millis(), id],
     )?;
     refresh_search(conn, id, &title, content)?;
     super::tasks::sync_from_checklist(conn, id, content)?;
@@ -92,15 +106,22 @@ pub fn update_content(conn: &Connection, id: i64, content: &str) -> Result<Note>
 /// Renames a note (the body is untouched).
 pub fn update_title(conn: &Connection, id: i64, title: &str) -> Result<Note> {
     let trimmed = title.trim();
-    let note = get(conn, id)?;
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    let note = get(&tx, id)?;
+    tx.execute(
         "UPDATE notes SET title = ?1, updated_at = ?2 WHERE id = ?3",
         params![trimmed, now_millis(), id],
     )?;
+    // A locked note keeps its body out of the search index, but its title is
+    // visible and must stay searchable.
     if !note.is_locked {
-        refresh_search(conn, id, trimmed, &note.content)?;
+        refresh_search(&tx, id, trimmed, &note.content)?;
+    } else {
+        refresh_search(&tx, id, trimmed, "")?;
     }
-    get(conn, id)
+    let updated = get(&tx, id)?;
+    tx.commit()?;
+    Ok(updated)
 }
 
 /// Moves a note to another folder (`None` = the "all notes" bucket).
@@ -243,29 +264,29 @@ pub fn purge_expired(conn: &Connection, days: i64) -> Result<i64> {
 // ---------------------------------------------------------------------------
 
 fn map_summary(row: &Row<'_>) -> rusqlite::Result<NoteSummary> {
-    let content: String = row.get("content")?;
     Ok(NoteSummary {
         id: row.get("id")?,
         folder_id: row.get("folder_id")?,
         title: row.get("title")?,
-        preview: preview(&content),
+        preview: row.get("preview")?,
         is_pinned: row.get::<_, i64>("is_pinned")? != 0,
         is_locked: row.get::<_, i64>("is_locked")? != 0,
         is_archived: row.get::<_, i64>("is_archived")? != 0,
         color: row.get("color")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
-        word_count: counts(&content).words,
+        word_count: row.get("word_count")?,
         tags: Vec::new(),
     })
 }
 
-/// Loads the tags of many notes in a single query.
-fn attach_tags(conn: &Connection, mut notes: Vec<NoteSummary>) -> Result<Vec<NoteSummary>> {
-    if notes.is_empty() {
-        return Ok(notes);
+/// Loads the tags of many notes in a single query, grouped by note id.
+fn tags_for_ids(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, Vec<Tag>>> {
+    let mut map: HashMap<i64, Vec<Tag>> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(map);
     }
-    let placeholders = std::iter::repeat_n("?", notes.len())
+    let placeholders = std::iter::repeat_n("?", ids.len())
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!(
@@ -274,9 +295,8 @@ fn attach_tags(conn: &Connection, mut notes: Vec<NoteSummary>) -> Result<Vec<Not
          WHERE nt.note_id IN ({placeholders})
          ORDER BY t.name COLLATE NOCASE"
     );
-    let ids = notes.iter().map(|note| note.id);
     let mut statement = conn.prepare(&sql)?;
-    let rows = statement.query_map(params_from_iter(ids), |row| {
+    let rows = statement.query_map(params_from_iter(ids.iter().copied()), |row| {
         Ok((
             row.get::<_, i64>(0)?,
             Tag {
@@ -287,11 +307,20 @@ fn attach_tags(conn: &Connection, mut notes: Vec<NoteSummary>) -> Result<Vec<Not
         ))
     })?;
 
-    let mut map: HashMap<i64, Vec<Tag>> = HashMap::new();
     for row in rows {
         let (note_id, tag) = row?;
         map.entry(note_id).or_default().push(tag);
     }
+    Ok(map)
+}
+
+/// Loads the tags of many notes in a single query.
+fn attach_tags(conn: &Connection, mut notes: Vec<NoteSummary>) -> Result<Vec<NoteSummary>> {
+    if notes.is_empty() {
+        return Ok(notes);
+    }
+    let ids: Vec<i64> = notes.iter().map(|note| note.id).collect();
+    let mut map = tags_for_ids(conn, &ids)?;
     for note in &mut notes {
         if let Some(tags) = map.remove(&note.id) {
             note.tags = tags;
@@ -351,7 +380,7 @@ pub fn search(
          LIMIT ?3"
     );
     let mut statement = conn.prepare(&sql)?;
-    let rows = statement
+    let mut rows = statement
         .query_map(params![match_query, folder_id, limit], |row| {
             let snippet: String = row.get("snippet")?;
             Ok(SearchHit {
@@ -361,22 +390,15 @@ pub fn search(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let summaries: Vec<NoteSummary> = rows.iter().map(|hit| hit.note.clone()).collect();
-    let with_tags = attach_tags(conn, summaries)?;
-    let tags_by_id: HashMap<i64, Vec<Tag>> = with_tags
-        .into_iter()
-        .map(|note| (note.id, note.tags))
-        .collect();
-
-    Ok(rows
-        .into_iter()
-        .map(|mut hit| {
-            if let Some(tags) = tags_by_id.get(&hit.note.id) {
-                hit.note.tags = tags.clone();
-            }
-            hit
-        })
-        .collect())
+    // Attach tags in place: no full clone of every hit to move tags across.
+    let ids: Vec<i64> = rows.iter().map(|hit| hit.note.id).collect();
+    let mut tags_by_id = tags_for_ids(conn, &ids)?;
+    for hit in &mut rows {
+        if let Some(tags) = tags_by_id.remove(&hit.note.id) {
+            hit.note.tags = tags;
+        }
+    }
+    Ok(rows)
 }
 
 /// Number of notes in a folder (or overall) excluding the trash.
@@ -414,6 +436,9 @@ pub fn archived_count(conn: &Connection) -> Result<i64> {
 // ---------------------------------------------------------------------------
 
 /// Encrypts a note's body and marks it as locked.
+///
+/// Earlier plain-text history is removed as well: keeping it would expose the
+/// body of a locked note to anyone who opens the version list.
 pub fn lock(conn: &Connection, id: i64, password: &str) -> Result<Note> {
     let note = get(conn, id)?;
     if note.is_locked {
@@ -422,12 +447,20 @@ pub fn lock(conn: &Connection, id: i64, password: &str) -> Result<Note> {
         )));
     }
     let blob = crypto::encrypt(&note.content, password)?;
-    conn.execute(
-        "UPDATE notes SET content = ?1, is_locked = 1, updated_at = ?2 WHERE id = ?3",
+    let tx = conn.unchecked_transaction()?;
+    // A locked note shows no preview: the body is ciphertext now.
+    tx.execute(
+        "UPDATE notes SET content = ?1, is_locked = 1, preview = '', word_count = 0, updated_at = ?2 WHERE id = ?3",
         params![blob, now_millis(), id],
     )?;
-    refresh_search(conn, id, &note.title, "")?;
-    get(conn, id)
+    tx.execute(
+        "DELETE FROM note_versions WHERE note_id = ?1",
+        params![id],
+    )?;
+    refresh_search(&tx, id, &note.title, "")?;
+    let locked = get(&tx, id)?;
+    tx.commit()?;
+    Ok(locked)
 }
 
 /// Verifies `password` and returns the decrypted body.
@@ -445,52 +478,79 @@ pub fn save_locked(conn: &Connection, id: i64, password: &str, plaintext: &str) 
     if !note.is_locked {
         return update_content(conn, id, plaintext);
     }
-    // Verify the password against the existing ciphertext first.
-    crypto::decrypt(&note.content, password)?;
+    // One key derivation checks the password and encrypts the new body.
+    let blob = crypto::verify_and_encrypt(&note.content, password, plaintext)?;
     versions::snapshot(conn, &note)?;
-    let blob = crypto::encrypt(plaintext, password)?;
     let title = derive_title(plaintext);
-    conn.execute(
-        "UPDATE notes SET content = ?1, title = ?2, updated_at = ?3 WHERE id = ?4",
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE notes SET content = ?1, title = ?2, preview = '', word_count = 0, updated_at = ?3 WHERE id = ?4",
         params![blob, title, now_millis(), id],
     )?;
-    get(conn, id)
+    // The body stays out of the search index; the title is visible.
+    refresh_search(&tx, id, &title, "")?;
+    let saved = get(&tx, id)?;
+    tx.commit()?;
+    Ok(saved)
 }
 
 /// Removes the lock, keeping the current body (requires the password).
 pub fn unlock_permanently(conn: &Connection, id: i64, password: &str) -> Result<Note> {
     let plaintext = unlock(conn, id, password)?;
     let title = derive_title(&plaintext);
-    conn.execute(
-        "UPDATE notes SET content = ?1, title = ?2, is_locked = 0, updated_at = ?3 WHERE id = ?4",
-        params![plaintext, title, now_millis(), id],
+    let summary = preview(&plaintext);
+    let words = counts(&plaintext).words;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE notes SET content = ?1, title = ?2, preview = ?3, word_count = ?4, is_locked = 0, updated_at = ?5 WHERE id = ?6",
+        params![plaintext, title, summary, words, now_millis(), id],
     )?;
-    refresh_search(conn, id, &title, &plaintext)?;
-    super::tasks::sync_from_checklist(conn, id, &plaintext)?;
-    get(conn, id)
+    refresh_search(&tx, id, &title, &plaintext)?;
+    super::tasks::sync_from_checklist(&tx, id, &plaintext)?;
+    let unlocked = get(&tx, id)?;
+    tx.commit()?;
+    Ok(unlocked)
 }
 
 /// Duplicates a note (used by "duplicate" in the command palette).
+///
+/// A locked note stays locked: its body is a ciphertext blob, so copying it as
+/// a plain note would show garbage and let later edits overwrite the cipher.
 pub fn duplicate(conn: &Connection, id: i64) -> Result<Note> {
     let note = get(conn, id)?;
     let now = now_millis();
     let title = format!("{} (نسخة)", note.title);
-    conn.execute(
-        "INSERT INTO notes(folder_id, title, content, content_format, color, direction, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+    let (summary, words) = if note.is_locked {
+        (String::new(), 0)
+    } else {
+        (preview(&note.content), counts(&note.content).words)
+    };
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO notes(folder_id, title, content, content_format, is_locked, color, direction, preview, word_count, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
         params![
             note.folder_id,
             title,
             note.content,
             note.content_format,
+            note.is_locked as i64,
             note.color,
             note.direction,
+            summary,
+            words,
             now
         ],
     )?;
-    let new_id = conn.last_insert_rowid();
-    refresh_search(conn, new_id, &title, &note.content)?;
-    get(conn, new_id)
+    let new_id = tx.last_insert_rowid();
+    if !note.is_locked {
+        refresh_search(&tx, new_id, &title, &note.content)?;
+    } else {
+        refresh_search(&tx, new_id, &title, "")?;
+    }
+    let copy = get(&tx, new_id)?;
+    tx.commit()?;
+    Ok(copy)
 }
 
 #[cfg(test)]
@@ -629,6 +689,35 @@ mod tests {
         let copy = duplicate(db.conn(), note.id).expect("dup");
         assert!(copy.title.contains("نسخة"));
         assert_eq!(copy.content, "محتوى");
+    }
+
+    #[test]
+    fn locked_note_listing_has_no_preview() {
+        let db = db();
+        let note = create(db.conn(), None).expect("create");
+        update_content(db.conn(), note.id, "نص سري للغاية").expect("update");
+        let listed = list(db.conn(), &ListQuery::default()).expect("list");
+        assert!(listed[0].preview.contains("سري"));
+        lock(db.conn(), note.id, "pass").expect("lock");
+        let listed = list(db.conn(), &ListQuery::default()).expect("list");
+        assert_eq!(listed[0].preview, "", "ciphertext must not leak as preview");
+        assert_eq!(listed[0].word_count, 0);
+        unlock_permanently(db.conn(), note.id, "pass").expect("unlock");
+        let listed = list(db.conn(), &ListQuery::default()).expect("list");
+        assert!(listed[0].preview.contains("سري"));
+    }
+
+    #[test]
+    fn duplicate_of_locked_note_stays_locked() {
+        let db = db();
+        let note = create(db.conn(), None).expect("create");
+        update_content(db.conn(), note.id, "سري").expect("update");
+        lock(db.conn(), note.id, "pass").expect("lock");
+        let copy = duplicate(db.conn(), note.id).expect("dup");
+        assert!(copy.is_locked, "the copy must stay locked");
+        assert_eq!(unlock(db.conn(), copy.id, "pass").expect("unlock"), "سري");
+        // Updating a locked copy in plain text must be refused.
+        assert!(update_content(db.conn(), copy.id, "نص").is_err());
     }
 
     #[test]

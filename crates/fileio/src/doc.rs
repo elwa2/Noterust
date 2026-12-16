@@ -12,7 +12,7 @@ use std::path::Path;
 use encoding_rs::{CoderResult, Decoder, Encoding};
 use ropey::Rope;
 
-use crate::{detect_encoding, detect_line_ending, is_probably_binary, Result};
+use crate::{detect_encoding, is_probably_binary, Result};
 
 const CHUNK: usize = 256 * 1024;
 const SNIFF: usize = 64 * 1024;
@@ -69,8 +69,9 @@ impl TextDocument {
         }
         push_decoded(&mut decoder, &[], true, &mut rope);
 
-        let text_snapshot = rope.to_string();
-        let line_ending = detect_line_ending(&text_snapshot);
+        // Count line endings straight from the rope: building a full String of
+        // a very large file here would double its memory for no reason.
+        let line_ending = detect_line_ending_rope(&rope);
 
         Ok(Self {
             rope,
@@ -112,21 +113,25 @@ impl TextDocument {
     pub fn counts(&self) -> noterust_core::TextCounts {
         let chars = self.rope.len_chars();
         let lines = self.rope.len_lines();
+        // A word is a run of non-whitespace characters; every run counts once.
         let mut words = 0i64;
         let mut chars_no_spaces = 0i64;
+        let mut in_word = false;
         for chunk in self.rope.chunks() {
             for c in chunk.chars() {
                 if c.is_whitespace() {
-                    if c == '\n' {
-                        words += 1;
-                    }
+                    in_word = false;
                 } else {
                     chars_no_spaces += 1;
+                    if !in_word {
+                        words += 1;
+                        in_word = true;
+                    }
                 }
             }
         }
         noterust_core::TextCounts {
-            words: words.max(if chars > 0 { 1 } else { 0 }),
+            words,
             chars: chars as i64,
             chars_no_spaces,
             lines: lines as i64,
@@ -142,6 +147,41 @@ impl TextDocument {
             truncated: self.truncated,
             bytes: self.bytes,
         }
+    }
+}
+
+/// Same rule as `detect_line_ending`, but read from the rope in chunks.
+fn detect_line_ending_rope(rope: &Rope) -> String {
+    let mut crlf = 0usize;
+    let mut lf_raw = 0usize;
+    let mut cr_raw = 0usize;
+    let mut prev_cr = false;
+    for chunk in rope.chunks() {
+        for ch in chunk.chars() {
+            match ch {
+                '\r' => {
+                    cr_raw += 1;
+                    prev_cr = true;
+                }
+                '\n' => {
+                    lf_raw += 1;
+                    if prev_cr {
+                        crlf += 1;
+                    }
+                    prev_cr = false;
+                }
+                _ => prev_cr = false,
+            }
+        }
+    }
+    let lf = lf_raw.saturating_sub(crlf);
+    let cr = cr_raw.saturating_sub(crlf);
+    if crlf >= lf && crlf >= cr && crlf > 0 {
+        "CRLF".to_string()
+    } else if cr > lf {
+        "CR".to_string()
+    } else {
+        "LF".to_string()
     }
 }
 
@@ -218,7 +258,13 @@ mod tests {
         let path = write("words.txt", "one two three".as_bytes());
         let document = TextDocument::open(&path).expect("open");
         let counts = document.counts();
-        assert_eq!(counts.words, 1);
+        assert_eq!(counts.words, 3);
         assert_eq!(counts.chars_no_spaces, 11);
+        let path = write("arabic.txt", "سطر أول\nسطر ثانٍ".as_bytes());
+        let document = TextDocument::open(&path).expect("open");
+        assert_eq!(document.counts().words, 4);
+        let path = write("empty.txt", b"");
+        let document = TextDocument::open(&path).expect("open");
+        assert_eq!(document.counts().words, 0);
     }
 }

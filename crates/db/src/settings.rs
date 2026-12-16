@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::Result;
 
@@ -13,7 +13,7 @@ pub fn get(conn: &Connection, key: &str) -> Result<Option<String>> {
             params![key],
             |row| row.get::<_, String>(0),
         )
-        .ok();
+        .optional()?;
     Ok(value)
 }
 

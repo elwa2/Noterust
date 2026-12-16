@@ -49,6 +49,11 @@ pub struct AppState {
 impl AppState {
     pub fn stop_all_watchers(&self) {
         if let Ok(mut map) = self.watchers.lock() {
+            // Signal every watcher thread before forgetting it; clearing the
+            // map alone leaves those threads running forever.
+            for flag in map.values() {
+                flag.store(true, Ordering::Relaxed);
+            }
             map.clear();
         }
     }
@@ -60,9 +65,7 @@ where
     T: Send + 'static,
     F: FnOnce(&mut Db) -> Result<T, DbError> + Send + 'static,
 {
-    tauri::async_runtime::spawn_blocking(move || db.call(f))
-        .await
-        .map_err(|err| err.to_string())?
+    db.call_async(f).await
 }
 
 async fn blocking<T, F>(f: F) -> Result<T, String>
@@ -1015,14 +1018,23 @@ pub async fn export_zip(state: State<'_, AppState>) -> Result<Option<String>, St
 
 #[tauri::command]
 pub async fn import_json_file(state: State<'_, AppState>) -> Result<Option<ImportStats>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("استيراد نسخة JSON")
-        .add_filter("JSON", &["json"])
-        .pick_file()
-    else {
+    // The dialog and the file read block their thread, so they run off the
+    // async runtime.
+    let picked = blocking(|| {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("استيراد نسخة JSON")
+            .add_filter("JSON", &["json"])
+            .pick_file()
+        else {
+            return Ok(None);
+        };
+        let json = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
+        Ok(Some(json))
+    })
+    .await?;
+    let Some(json) = picked else {
         return Ok(None);
     };
-    let json = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
     let db = state.db.clone();
     let stats = db_call(db, move |db| {
         noterust_db::export::import_json(db.conn_mut(), &json)
@@ -1089,11 +1101,13 @@ pub async fn open_path(state: State<'_, AppState>, path: String) -> Result<Opene
     let normalized_path = file_path.to_string_lossy().to_string();
     let encoding = payload.encoding.clone();
     let line_ending = payload.line_ending.clone();
-    let text = payload.text.clone();
     let source_path = normalized_path.clone();
 
-    let note = db_call(db, move |db| {
-        match noterust_db::notes::by_source_path(db.conn(), &source_path)? {
+    // The body is moved into the database job and handed back with the note,
+    // so a multi-megabyte file is not cloned twice for this call.
+    let (note, text) = db_call(db, move |db| {
+        let text = payload.text;
+        let note = match noterust_db::notes::by_source_path(db.conn(), &source_path)? {
             Some(existing) => {
                 noterust_db::notes::set_source(
                     db.conn(),
@@ -1124,7 +1138,8 @@ pub async fn open_path(state: State<'_, AppState>, path: String) -> Result<Opene
                     Some(&line_ending),
                 )
             }
-        }
+        }?;
+        Ok((note, text))
     })
     .await?;
 
@@ -1134,7 +1149,7 @@ pub async fn open_path(state: State<'_, AppState>, path: String) -> Result<Opene
     Ok(OpenedFile {
         note_id: note.id,
         path: normalized_path,
-        text: payload.text,
+        text,
         encoding: payload.encoding,
         line_ending: payload.line_ending,
         bytes: payload.bytes,
@@ -1144,23 +1159,25 @@ pub async fn open_path(state: State<'_, AppState>, path: String) -> Result<Opene
 
 #[tauri::command]
 pub async fn open_file_dialog(state: State<'_, AppState>) -> Result<Option<OpenedFile>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("فتح ملف")
-        .add_filter(
-            "كل الملفات النصية",
-            &[
-                "txt", "log", "md", "json", "xml", "csv", "ini", "cfg", "bat", "ps1", "sh", "rs",
-                "html", "css", "js", "ts", "sql",
-            ],
-        )
-        .add_filter("كل الملفات", &["*"])
-        .pick_file()
-    else {
+    let picked = blocking(|| {
+        let path = rfd::FileDialog::new()
+            .set_title("فتح ملف")
+            .add_filter(
+                "كل الملفات النصية",
+                &[
+                    "txt", "log", "md", "json", "xml", "csv", "ini", "cfg", "bat", "ps1",
+                    "sh", "rs", "html", "css", "js", "ts", "sql",
+                ],
+            )
+            .add_filter("كل الملفات", &["*"])
+            .pick_file();
+        Ok(path.map(|path| path.to_string_lossy().to_string()))
+    })
+    .await?;
+    let Some(path) = picked else {
         return Ok(None);
     };
-    open_path(state, path.to_string_lossy().to_string())
-        .await
-        .map(Some)
+    open_path(state, path).await.map(Some)
 }
 
 #[tauri::command]
@@ -1279,29 +1296,29 @@ pub async fn import_dialog(
     state: State<'_, AppState>,
     folder_id: Option<i64>,
 ) -> Result<Option<ImportStats>, String> {
-    let Some(paths) = rfd::FileDialog::new()
-        .set_title("استيراد ملفات نصية")
-        .add_filter(
-            "نص",
-            &[
-                "txt", "log", "md", "json", "xml", "csv", "ini", "cfg", "bat", "ps1",
-            ],
-        )
-        .add_filter("كل الملفات", &["*"])
-        .pick_files()
-    else {
+    let picked = blocking(|| {
+        let paths = rfd::FileDialog::new()
+            .set_title("استيراد ملفات نصية")
+            .add_filter(
+                "نص",
+                &[
+                    "txt", "log", "md", "json", "xml", "csv", "ini", "cfg", "bat", "ps1",
+                ],
+            )
+            .add_filter("كل الملفات", &["*"])
+            .pick_files();
+        Ok(paths.map(|paths| {
+            paths
+                .iter()
+                .map(|path| path.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+        }))
+    })
+    .await?;
+    let Some(paths) = picked else {
         return Ok(None);
     };
-    import_paths(
-        state,
-        folder_id,
-        paths
-            .iter()
-            .map(|path| path.to_string_lossy().to_string())
-            .collect(),
-    )
-    .await
-    .map(Some)
+    import_paths(state, folder_id, paths).await.map(Some)
 }
 
 #[tauri::command]
@@ -1309,26 +1326,35 @@ pub async fn import_folder_dialog(
     state: State<'_, AppState>,
     folder_id: Option<i64>,
 ) -> Result<Option<ImportStats>, String> {
-    let Some(dir) = rfd::FileDialog::new()
-        .set_title("استيراد مجلد كامل")
-        .pick_folder()
-    else {
+    // Walking a large folder tree and showing the dialog both block, so they
+    // run on the blocking pool instead of the async thread.
+    let picked = blocking(|| {
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("استيراد مجلد كامل")
+            .pick_folder()
+        else {
+            return Ok(None);
+        };
+        let files = noterust_fileio::collect_text_files(&dir)
+            .into_iter()
+            .filter(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| {
+                        noterust_fileio::TEXT_EXTENSIONS
+                            .iter()
+                            .any(|known| known.eq_ignore_ascii_case(ext))
+                    })
+                    .unwrap_or(false)
+            })
+            .map(|path| path.to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        Ok(Some(files))
+    })
+    .await?;
+    let Some(files) = picked else {
         return Ok(None);
     };
-    let files = noterust_fileio::collect_text_files(&dir)
-        .into_iter()
-        .filter(|path| {
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| {
-                    noterust_fileio::TEXT_EXTENSIONS
-                        .iter()
-                        .any(|known| known.eq_ignore_ascii_case(ext))
-                })
-                .unwrap_or(false)
-        })
-        .map(|path| path.to_string_lossy().to_string())
-        .collect::<Vec<_>>();
     import_paths(state, folder_id, files).await.map(Some)
 }
 
@@ -1752,7 +1778,8 @@ const MAX_ATTACHMENT_BYTES: usize = 30 * 1024 * 1024;
 /// Stores a pasted image (Base64) in the assets folder and returns its name,
 /// which is what the note text references as `noteimg://<name>`.
 fn write_attachment(paths: &Paths, data: &str, ext: &str) -> Result<String, String> {
-    let bytes = crate::base64::decode(data)?;
+    let bytes = noterust_crypto::decode_base64(data)
+        .map_err(|_| "بيانات الصورة غير صالحة".to_string())?;
     store_attachment_bytes(paths, &bytes, ext)
 }
 
@@ -1809,7 +1836,7 @@ fn load_attachment(paths: &Paths, name: &str) -> Result<String, String> {
     Ok(format!(
         "data:{};base64,{}",
         image_mime(name),
-        crate::base64::encode(&bytes)
+        noterust_crypto::encode_base64(&bytes)
     ))
 }
 
@@ -1886,13 +1913,15 @@ fn read_board(paths: &Paths) -> Result<Option<String>, String> {
 
 /// Auto-saved whiteboard state (same JSON the board keeps in localStorage).
 #[tauri::command]
-pub fn save_board(state: State<'_, AppState>, data: String) -> Result<(), String> {
-    write_board(&state.paths, &data)
+pub async fn save_board(state: State<'_, AppState>, data: String) -> Result<(), String> {
+    let paths = state.paths.clone();
+    blocking(move || write_board(&paths, &data)).await
 }
 
 #[tauri::command]
-pub fn load_board(state: State<'_, AppState>) -> Result<Option<String>, String> {
-    read_board(&state.paths)
+pub async fn load_board(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let paths = state.paths.clone();
+    blocking(move || read_board(&paths)).await
 }
 
 fn write_html_lab(paths: &Paths, data: &str) -> Result<(), String> {
@@ -1905,13 +1934,15 @@ fn read_html_lab(paths: &Paths) -> Result<Option<String>, String> {
 
 /// Auto-saved HTML playground document.
 #[tauri::command]
-pub fn save_html_lab(state: State<'_, AppState>, data: String) -> Result<(), String> {
-    write_html_lab(&state.paths, &data)
+pub async fn save_html_lab(state: State<'_, AppState>, data: String) -> Result<(), String> {
+    let paths = state.paths.clone();
+    blocking(move || write_html_lab(&paths, &data)).await
 }
 
 #[tauri::command]
-pub fn load_html_lab(state: State<'_, AppState>) -> Result<Option<String>, String> {
-    read_html_lab(&state.paths)
+pub async fn load_html_lab(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let paths = state.paths.clone();
+    blocking(move || read_html_lab(&paths)).await
 }
 
 /// Stores the document the `htmlpreview://` protocol serves to the preview frame.
@@ -1976,34 +2007,51 @@ pub fn ui_ready(state: State<'_, AppState>, stage: String) -> u64 {
 }
 
 #[tauri::command]
-pub fn save_attachment(
+pub async fn save_attachment(
     state: State<'_, AppState>,
     data: String,
     ext: String,
 ) -> Result<String, String> {
-    write_attachment(&state.paths, &data, &ext)
+    let paths = state.paths.clone();
+    blocking(move || write_attachment(&paths, &data, &ext)).await
 }
 
 #[tauri::command]
-pub fn import_attachment(state: State<'_, AppState>, path: String) -> Result<String, String> {
-    import_attachment_file(&state.paths, &path)
+pub async fn import_attachment(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<String, String> {
+    let paths = state.paths.clone();
+    blocking(move || import_attachment_file(&paths, &path)).await
 }
 
 #[tauri::command]
-pub fn read_attachment(state: State<'_, AppState>, name: String) -> Result<String, String> {
-    load_attachment(&state.paths, &name)
+pub async fn read_attachment(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<String, String> {
+    let paths = state.paths.clone();
+    blocking(move || load_attachment(&paths, &name)).await
 }
 
 /// Removes the file behind a `noteimg://` reference the user deleted.
 #[tauri::command]
-pub fn delete_attachment(state: State<'_, AppState>, name: String) -> Result<(), String> {
-    remove_attachment(&state.paths, &name)
+pub async fn delete_attachment(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<(), String> {
+    let paths = state.paths.clone();
+    blocking(move || remove_attachment(&paths, &name)).await
 }
 
 /// Puts back an image removed by `delete_attachment`.
 #[tauri::command]
-pub fn restore_attachment(state: State<'_, AppState>, name: String) -> Result<(), String> {
-    restore_attachment_file(&state.paths, &name)
+pub async fn restore_attachment(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<(), String> {
+    let paths = state.paths.clone();
+    blocking(move || restore_attachment_file(&paths, &name)).await
 }
 
 #[tauri::command]
@@ -2071,7 +2119,7 @@ mod attachment_tests {
     #[test]
     fn round_trip_attachment() {
         let paths = temp_paths("attach");
-        let data = crate::base64::encode(b"png-bytes");
+        let data = noterust_crypto::encode_base64(b"png-bytes");
         let name = write_attachment(&paths, &data, "png").expect("write");
         assert!(name.ends_with(".png"), "{name}");
         let url = load_attachment(&paths, &name).expect("read");

@@ -83,15 +83,19 @@ pub fn for_note(conn: &Connection, note_id: i64) -> Result<Vec<Tag>> {
 
 /// Replaces the tag set of a note, creating missing tags.
 pub fn set_for_note(conn: &Connection, note_id: i64, names: &[String]) -> Result<Vec<Tag>> {
-    conn.execute("DELETE FROM note_tags WHERE note_id = ?1", params![note_id])?;
+    // One transaction: a bad tag name must not leave the note with no tags.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM note_tags WHERE note_id = ?1", params![note_id])?;
     for name in names {
-        let tag = ensure(conn, name, "#8ab4f8")?;
-        conn.execute(
+        let tag = ensure(&tx, name, "#8ab4f8")?;
+        tx.execute(
             "INSERT OR IGNORE INTO note_tags(note_id, tag_id) VALUES (?1, ?2)",
             params![note_id, tag.id],
         )?;
     }
-    for_note(conn, note_id)
+    let tags = for_note(&tx, note_id)?;
+    tx.commit()?;
+    Ok(tags)
 }
 
 pub fn delete(conn: &Connection, id: i64) -> Result<()> {

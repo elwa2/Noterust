@@ -128,7 +128,12 @@ pub fn restore_into(conn: &mut Connection, backup_path: &Path) -> Result<()> {
 impl crate::Db {
     /// Restores from a backup file into the running database.
     pub fn restore_from_file(&mut self, backup_path: &Path) -> Result<()> {
-        restore_into(&mut self.conn, backup_path)
+        restore_into(&mut self.conn, backup_path)?;
+        // A backup from an older version carries an older schema: bring it up
+        // to date and fill the stored list columns.
+        crate::migrations::run(&mut self.conn)?;
+        crate::backfill_summaries(&self.conn)?;
+        Ok(())
     }
 
     /// Convenience wrapper used on startup.

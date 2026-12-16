@@ -6,7 +6,6 @@
 //! message instead of an obscure panic), then the data directories and the
 //! database are prepared, and only then is the window created.
 
-mod base64;
 mod commands;
 mod db_worker;
 mod paths;

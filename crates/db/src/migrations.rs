@@ -200,6 +200,14 @@ CREATE TABLE ai_connections (
 CREATE INDEX idx_ai_connections_created ON ai_connections(created_at);
 "#;
 
+/// Stored list columns: the middle column no longer reads whole note bodies.
+/// `word_count = -1` marks rows written before this migration; the Rust side
+/// backfills them from `content` when the database is opened.
+const SCHEMA_V6: &str = r#"
+ALTER TABLE notes ADD COLUMN preview TEXT NOT NULL DEFAULT '';
+ALTER TABLE notes ADD COLUMN word_count INTEGER NOT NULL DEFAULT -1;
+"#;
+
 /// Rebuilds the search index from `notes`.
 ///
 /// If the FTS5 document list ever drifts away from the `notes` table, SQLite
@@ -217,6 +225,7 @@ pub fn migrations() -> Migrations<'static> {
         M::up(SCHEMA_V3),
         M::up(SCHEMA_V4),
         M::up(REPAIR_SEARCH_INDEX),
+        M::up(SCHEMA_V6),
     ])
 }
 
