@@ -8,6 +8,7 @@ export interface SidebarItem {
 
 export const SIDEBAR_ITEMS: SidebarItem[] = [
   { id: "notes", name: "كل الملاحظات" },
+  { id: "notepad", name: "المفكرة" },
   { id: "trash", name: "المحذوفة مؤخراً" },
   { id: "tasks", name: "المهام" },
   { id: "finance", name: "الدخل والمصروفات" },

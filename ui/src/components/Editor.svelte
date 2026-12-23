@@ -161,6 +161,10 @@
 
   /** Where the caret last sat inside the preview, kept across redraws. */
   let savedRange: Range | null = null;
+  /** Caret block and offset of every note, so opening it again finds the place. */
+  const caretMemory = new Map<number, ReaderCaretModel>();
+  /** Caret to put back once a newly opened note has been drawn. */
+  let pendingCaret: ReaderCaretModel | null = null;
   const loadingImages = new Set<string>();
   let readerEl: HTMLElement | null = null;
   /** Image the user picked in the preview; the Delete key removes it. */
@@ -336,6 +340,7 @@
 
   async function hydrate(current: Note) {
     unlockError = "";
+    pendingCaret = null;
     readerEditing = false;
     sourcePeek = "";
     loadedNote = current;
@@ -406,6 +411,15 @@
       previewHtml = "";
     } else if (preview) {
       refreshPreview();
+    }
+    // The note opens where the user left the caret, not at the top.
+    pendingCaret = preview && !htmlPreview ? (caretMemory.get(current.id) ?? null) : null;
+    if (pendingCaret) {
+      const model = pendingCaret;
+      pendingCaret = null;
+      void tick().then(() => {
+        if (preview && !htmlPreview) restoreReaderCaret(model, true);
+      });
     }
   }
 
@@ -970,9 +984,18 @@
     item.className = "md-task";
     const check = document.createElement("span");
     check.className = "md-check";
+    check.setAttribute("role", "checkbox");
+    check.setAttribute("aria-checked", "false");
+    // A box the caret cannot enter: typing beside it belongs in the text span.
+    check.contentEditable = "false";
     const text = document.createElement("span");
     text.className = "md-task-text";
-    for (const node of nodes) text.appendChild(node);
+    for (const node of nodes) {
+      // A heading's fold arrow belongs to the heading, not to the task.
+      if (node.nodeType === Node.ELEMENT_NODE && (node as HTMLElement).classList.contains("md-fold"))
+        continue;
+      text.appendChild(node);
+    }
     item.append(check, text);
     return item;
   }
@@ -1162,6 +1185,7 @@
     if (!root || trashed || lockedView) return false;
     const range = readerCaret();
     if (!range || !root.contains(range.commonAncestorContainer)) return false;
+    const caretBefore = captureReaderCaret();
     const offsets = textOffsets(root);
     const start = boundaryOffset(range, offsets, true);
     const end = boundaryOffset(range, offsets, false);
@@ -1230,6 +1254,8 @@
     // Saving now means the task page already lists the new items.
     void saveNow();
     refreshPreview();
+    // The redraw drops the caret; an empty new box gets it back, ready to type.
+    focusEmptyTask(caretBefore);
     store.toast("تحوّلت السطور المحددة إلى قائمة تحقق");
     return true;
   }
@@ -1307,6 +1333,7 @@
     if (!root || trashed || lockedView) return false;
     const range = readerCaret();
     if (!range) return false;
+    const caretBefore = captureReaderCaret();
     // The preview block the caret sits in (`p`, `ul`, `h2`, …).
     let block: HTMLElement | null = null;
     let node: Node | null = range.startContainer;
@@ -1336,8 +1363,78 @@
     // Saving now means the task page already lists the new item.
     void saveNow();
     refreshPreview();
+    focusEmptyTask(caretBefore);
     store.toast("تحوّل السطر إلى قائمة تحقق");
     return true;
+  }
+
+  /** After a redraw the caret goes into the checklist item that was made, so
+      typing starts there. `near` is the block the user converted. */
+  function focusEmptyTask(near: ReaderCaretModel | null = null) {
+    void tick().then(() => {
+      const root = readerEl;
+      if (!root) return;
+      const items = Array.from(root.querySelectorAll<HTMLElement>("li.md-task"));
+      if (items.length === 0) return;
+      const blockIndex = (item: HTMLElement): number => {
+        let block: Element | null = item;
+        while (block && block.parentElement !== root) block = block.parentElement;
+        return block ? Array.from(root.children).indexOf(block) : -1;
+      };
+      let chosen = items[0];
+      if (near) {
+        let best = Infinity;
+        for (const item of items) {
+          // The closest task to the converted line wins; an empty one wins a
+          // tie, because it is the new box that waits for text.
+          const distance = Math.abs(blockIndex(item) - near.block);
+          const score = distance * 2 + (listItemText(item) === "" ? 0 : 1);
+          if (score < best) {
+            best = score;
+            chosen = item;
+          }
+        }
+      }
+      const text = chosen.querySelector<HTMLElement>(".md-task-text");
+      if (text) placeReaderCaretAt(text, listItemText(chosen) !== "");
+    });
+  }
+
+  /** Keeps text typed right beside a check box inside the item's text span, so
+      Enter and Backspace keep working on the item itself. Real blocks (a
+      nested list, a picture) are left where they are. */
+  function normalizeReaderTasks(root: HTMLElement) {
+    const blocks = new Set([
+      "UL",
+      "OL",
+      "P",
+      "DIV",
+      "TABLE",
+      "PRE",
+      "BLOCKQUOTE",
+      "H1",
+      "H2",
+      "H3",
+      "H4",
+      "H5",
+      "H6",
+      "HR",
+    ]);
+    for (const item of root.querySelectorAll<HTMLElement>("li.md-task")) {
+      let text = item.querySelector<HTMLElement>(".md-task-text");
+      if (!text) {
+        text = document.createElement("span");
+        text.className = "md-task-text";
+        item.appendChild(text);
+      }
+      let stray = text.nextSibling;
+      while (stray) {
+        const next = stray.nextSibling;
+        if (stray.nodeType === Node.ELEMENT_NODE && blocks.has((stray as HTMLElement).tagName)) break;
+        text.appendChild(stray);
+        stray = next;
+      }
+    }
   }
 
   function duplicateLine() {
@@ -2146,15 +2243,24 @@
   function onReaderInput() {
     if (trashed || lockedView || !readerEl) return;
     readerEditing = true;
+    // Moving nodes while an IME composes would break the composition.
+    if (!composing) normalizeReaderTasks(readerEl);
     content = htmlToMarkdown(readerEl);
     markDirty(true);
     centerCaretInFocus();
     scheduleLivePreview();
+    // A finished marker turns into its block at once, so the checklist shows
+    // before the first task letter is typed.
+    if (LIVE_RENDER_RE.test(caretBlockText())) {
+      clearTimeout(liveTimer);
+      liveTimer = setTimeout(runLivePreview, 20);
+    }
+    rememberReaderPosition();
   }
 
   /** True when the note has Markdown that renders differently from its source. */
   function hasLiveMarkdown(text: string): boolean {
-    return /(^|\n)\s*(#{1,6}\s|[-*+]\s+|\d+[.)]\s+|>\s|```)|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|`[^`\n]+`/.test(
+    return /(^|\n)\s*(#{1,6}\s|[-*+]\s+|\d+[.)]\s+|>\s|```)|\[[^\]\n]+\]\([^)\s]+\)|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|`[^`\n]+`/.test(
       text,
     );
   }
@@ -2207,33 +2313,194 @@
     savedRange = range.cloneRange();
   }
 
-  /** Re-renders formatted Markdown after the user pauses in the preview,
-      keeping the caret at the same visible text position. */
+  /** A block whose marker is complete becomes a real element at once. */
+  const LIVE_RENDER_RE = /(^|\n)\s*(#{1,6}\s|[-*+]\s+\[[ xX]\])\s*$/;
+
+  /** The caret place is a block plus a character offset inside it. A redraw
+      keeps the same blocks, so this place survives it; a flat offset over the
+      whole note did not, and the caret jumped to another line. */
+  interface ReaderCaretModel {
+    block: number;
+    offset: number;
+    /** The caret sat at the end of a rule line ("---"). */
+    ruleAtEnd?: boolean;
+  }
+
+  /** Text nodes of one block, in order, without the check boxes and fold
+      arrows the renderer adds. */
+  function blockTextNodes(block: Element): Text[] {
+    const nodes: Text[] = [];
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = (node as Text).parentElement;
+        if (parent?.closest(".md-check, .md-fold")) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) nodes.push(node as Text);
+    return nodes;
+  }
+
+  /** Text of a block, with a line break for every `<br>`. Markdown typed at the
+      start of a new line inside one paragraph still has to be seen. */
+  function blockPlainText(block: Element): string {
+    let text = "";
+    const walk = (node: Node) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const parent = (node as Text).parentElement;
+        if (parent?.closest(".md-check, .md-fold")) return;
+        text += node.nodeValue ?? "";
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const element = node as HTMLElement;
+      if (element.tagName === "BR") {
+        text += "\n";
+        return;
+      }
+      for (const child of Array.from(element.childNodes)) walk(child);
+    };
+    walk(block);
+    return text;
+  }
+
+  /** Where the caret sits now, as a block plus a character offset. */
+  function captureReaderCaret(): ReaderCaretModel | null {
+    const root = readerEl;
+    if (!root) return null;
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return null;
+    const range = selection.getRangeAt(0);
+    if (!root.contains(range.commonAncestorContainer)) return null;
+    let block: Element | null =
+      range.startContainer.nodeType === Node.ELEMENT_NODE
+        ? (range.startContainer as Element)
+        : range.startContainer.parentElement;
+    while (block && block.parentElement !== root) block = block.parentElement;
+    if (!block) return null;
+    const index = Array.from(root.children).indexOf(block);
+    if (index < 0) return null;
+    const texts = blockTextNodes(block);
+    let offset = 0;
+    for (const text of texts) {
+      if (text === range.startContainer) {
+        offset += Math.min(range.startOffset, text.length);
+        break;
+      }
+      // A caret after this whole text node counts all of it.
+      if (range.comparePoint(text, text.length) < 0) offset += text.length;
+      else break;
+    }
+    const total = texts.reduce((sum, node) => sum + node.length, 0);
+    // A rule typed on the last line becomes a block of its own, and the caret
+    // has to pass it instead of going back to the word before it.
+    const lastLine = blockPlainText(block).split("\n").pop() ?? "";
+    const ruleAtEnd = offset >= total && /^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(lastLine);
+    return { block: index, offset, ruleAtEnd };
+  }
+
+  /** Puts the caret back on a block and offset from `captureReaderCaret`.
+      `editing` keeps the preview live; a blur only puts the place back. */
+  function restoreReaderCaret(
+    model: ReaderCaretModel | null,
+    focus = false,
+    editing = true,
+  ): boolean {
+    const root = readerEl;
+    if (!root || !model) return false;
+    const blocks = Array.from(root.children);
+    if (blocks.length === 0) return false;
+    const block = blocks[Math.min(Math.max(model.block, 0), blocks.length - 1)];
+    const texts = blockTextNodes(block);
+    let remaining = Math.max(0, model.offset);
+    let target: Text | null = null;
+    let targetOffset = 0;
+    for (const text of texts) {
+      if (remaining <= text.length) {
+        target = text;
+        targetOffset = remaining;
+        break;
+      }
+      remaining -= text.length;
+    }
+    if (focus) root.focus({ preventScroll: true });
+    const selection = window.getSelection();
+    if (!selection) return false;
+    const range = document.createRange();
+    if (target) {
+      range.setStart(target, targetOffset);
+    } else if (block instanceof HTMLElement) {
+      // An empty block still takes the caret; in a task the text span is the
+      // place to type in, not the item around the box.
+      const editable = block.querySelector<HTMLElement>(".md-task-text") ?? block;
+      range.selectNodeContents(editable);
+      range.collapse(false);
+    } else {
+      return false;
+    }
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    savedRange = range.cloneRange();
+    if (editing) readerEditing = true;
+    if (focus) {
+      const holder: Element = target?.parentElement ?? block;
+      const box = holder.getBoundingClientRect();
+      const pane = root.getBoundingClientRect();
+      if (box.top < pane.top + 24 || box.bottom > pane.bottom - 24) {
+        holder.scrollIntoView({ block: "nearest" });
+      }
+    }
+    return true;
+  }
+
+  /** Text of the block under the caret, without check boxes and fold arrows. */
+  function caretBlockText(): string {
+    const root = readerEl;
+    const model = captureReaderCaret();
+    if (!root || !model) return "";
+    const block = root.children[model.block] as HTMLElement | undefined;
+    if (!block) return "";
+    return blockPlainText(block);
+  }
+
+  /** Remembers the caret place of the open note. */
+  function rememberReaderPosition() {
+    const current = note;
+    if (!current) return;
+    const model = captureReaderCaret();
+    if (model) caretMemory.set(current.id, model);
+  }
+
+  /** Re-renders formatted Markdown after the user pauses in the preview. */
   function scheduleLivePreview() {
     clearTimeout(liveTimer);
     if (!preview || composing || !readerEditing) return;
-    liveTimer = setTimeout(() => {
-      if (!preview || composing || !readerEditing || !readerEl) return;
-      if (!hasLiveMarkdown(content)) return;
-      const selection = window.getSelection();
-      if (!selection || selection.rangeCount === 0) return;
-      const range = selection.getRangeAt(0);
-      if (!readerEl.contains(range.commonAncestorContainer)) return;
-      const offsets = textOffsets(readerEl);
-      const start = boundaryOffset(range, offsets, true);
-      const end = boundaryOffset(range, offsets, false);
-      if (start === Number.MAX_SAFE_INTEGER) return;
-      const html = renderMarkdown(content, imageAssets);
-      if (html === previewHtml && readerEl.innerHTML === html) return;
-      refreshPreview();
-      const safeEnd = Math.min(end, Number.MAX_SAFE_INTEGER);
-      void tick().then(() => {
-        if (!preview || !readerEl) return;
-        restoreReaderPlainSelection(readerEl, start, safeEnd);
-        readerEditing = true;
-        layoutImages();
-      });
-    }, 550);
+    liveTimer = setTimeout(runLivePreview, 450);
+  }
+
+  /** Redraws the note once the block under the caret became real Markdown.
+      Plain typing never redraws, so the caret cannot jump mid-word. */
+  function runLivePreview() {
+    if (!preview || composing || !readerEditing || !readerEl) return;
+    const caret = captureReaderCaret();
+    if (!caret) return;
+    const block = readerEl.children[caret.block] as HTMLElement | undefined;
+    const blockText = block ? blockPlainText(block) : "";
+    if (!hasLiveMarkdown(blockText)) return;
+    const html = renderMarkdown(content, imageAssets);
+    if (html === previewHtml && readerEl.innerHTML === html) return;
+    // A checklist line becomes a list, so the caret belongs in the new box.
+    const taskLine = /(^|\n)\s*[-*+]\s+\[[ xX]\]/.test(blockText);
+    refreshPreview();
+    void tick().then(() => {
+      if (!preview || !readerEl) return;
+      if (taskLine) focusEmptyTask(caret);
+      else restoreReaderCaret(caret);
+      readerEditing = true;
+      layoutImages();
+      centerCaretInFocus();
+    });
   }
 
   /** Saves a clipboard image and links it in the note. */
@@ -2824,6 +3091,8 @@
   /** The window lost focus (minimize, desktop, another app): keep the caret. */
   function onEditorWindowBlur() {
     if (textarea) rememberCaret();
+    // The preview keeps its place per note, even when no element blur fires.
+    if (preview && readerEl) rememberReaderPosition();
     restoreCaretOnFocus = !!savedCaret && savedCaret.id === (note?.id ?? null);
   }
 
@@ -3451,6 +3720,121 @@
     rememberReaderCaret();
   }
 
+  /** The text of one list item, without its check box and tick. */
+  function listItemText(li: HTMLElement): string {
+    return Array.from(li.childNodes)
+      .filter(
+        (child) =>
+          !(
+            child.nodeType === Node.ELEMENT_NODE &&
+            (child as HTMLElement).classList.contains("md-check")
+          ),
+      )
+      .map((child) => child.textContent ?? "")
+      .join("")
+      .trim();
+  }
+
+  /** Turns an empty list item into a paragraph of its own. The items above stay
+      a list, the items below become a second list, and the paragraph sits
+      between them — the place where normal typing goes on. */
+  function liftEmptyItem(li: HTMLElement): HTMLElement {
+    const list = li.parentElement as HTMLElement | null;
+    const paragraph = document.createElement("p");
+    paragraph.appendChild(document.createElement("br"));
+    const tailItems: HTMLElement[] = [];
+    let cursor = li.nextElementSibling as HTMLElement | null;
+    while (cursor) {
+      tailItems.push(cursor);
+      cursor = cursor.nextElementSibling as HTMLElement | null;
+    }
+    if (!list) {
+      li.replaceWith(paragraph);
+      return paragraph;
+    }
+    li.remove();
+    if (list.children.length === 0) list.replaceWith(paragraph);
+    else list.after(paragraph);
+    if (tailItems.length > 0) {
+      const tail = document.createElement(list.tagName.toLowerCase());
+      for (const item of tailItems) tail.appendChild(item);
+      paragraph.after(tail);
+    }
+    // A list with no items left must not stay an empty block of space.
+    if (list.children.length === 0) list.remove();
+    return paragraph;
+  }
+
+  /** Enter at the end of a heading, quote or paragraph starts a normal
+      paragraph. The browser would make an unstyled block instead, so the gap
+      between paragraphs looked different while typing. */
+  function handleReaderBlockEnter(event: KeyboardEvent): boolean {
+    const root = readerEl;
+    if (!root || trashed || lockedView) return false;
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return false;
+    const range = selection.getRangeAt(0);
+    if (!range.collapsed || !root.contains(range.commonAncestorContainer)) return false;
+    const node = range.startContainer;
+    const element = node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement;
+    if (element?.closest("li, td, th, pre, table, .md-image")) return false;
+    const block = element?.closest<HTMLElement>("p, h1, h2, h3, h4, h5, h6, blockquote") ?? null;
+    if (!block || !root.contains(block)) return false;
+    event.preventDefault();
+    const before = content;
+    const paragraph = document.createElement("p");
+    paragraph.appendChild(document.createElement("br"));
+    // Enter at the very start of a block opens an empty line above it.
+    const head = document.createRange();
+    head.selectNodeContents(block);
+    head.setEnd(range.startContainer, range.startOffset);
+    const emptyBlock = (block.textContent ?? "").trim() === "";
+    if (!emptyBlock && head.cloneContents().childNodes.length === 0) {
+      block.before(paragraph);
+    } else {
+      // The rest of the line moves into the new paragraph below.
+      const tail = document.createRange();
+      tail.setStart(range.startContainer, range.startOffset);
+      tail.setEnd(block, block.childNodes.length);
+      const rest = tail.extractContents();
+      if ((rest.textContent ?? "") !== "" || rest.childNodes.length > 0) {
+        paragraph.textContent = "";
+        paragraph.appendChild(rest);
+      }
+      block.after(paragraph);
+    }
+    content = htmlToMarkdown(root);
+    recordHistoryFrom(before);
+    scheduleAutosave();
+    placeReaderCaretAt(paragraph, false);
+    rememberReaderPosition();
+    return true;
+  }
+
+  /** Backspace on an empty checklist item removes the box and leaves a plain
+      paragraph, like every other notes editor. */
+  function handleReaderEmptyTaskBackspace(event: KeyboardEvent): boolean {
+    const root = readerEl;
+    if (!root || trashed || lockedView) return false;
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return false;
+    const range = selection.getRangeAt(0);
+    if (!range.collapsed || !root.contains(range.commonAncestorContainer)) return false;
+    const node = range.startContainer;
+    const element = node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement;
+    const item = element?.closest<HTMLElement>("li.md-task") ?? null;
+    if (!item || !root.contains(item) || listItemText(item) !== "") return false;
+    event.preventDefault();
+    const before = content;
+    const paragraph = liftEmptyItem(item);
+    content = htmlToMarkdown(root);
+    recordHistoryFrom(before);
+    scheduleAutosave();
+    placeReaderCaretAt(paragraph, false);
+    rememberReaderPosition();
+    return true;
+  }
+
   /** Enter inside a preview list continues the list or exits an empty item. */
   function handleReaderListEnter(event: KeyboardEvent): boolean {
     const root = readerEl;
@@ -3468,43 +3852,36 @@
     const isTask = li.classList.contains("md-task");
     const textEl = (isTask ? li.querySelector<HTMLElement>(".md-task-text") : li) ?? li;
     if (element?.closest(".md-check")) return false;
-    const plain = (isTask ? textEl.textContent : li.textContent)?.trim() ?? "";
+    // Text typed beside the box can sit in the item itself, so the whole item
+    // counts, less the box and its tick.
+    const plain = listItemText(li);
     const before = content;
     if (!plain) {
+      // Enter on an empty item steps out of the list: the box goes away and a
+      // paragraph takes its place, so the next Enter writes normal text.
       event.preventDefault();
-      if (list.children.length > 1) {
-        const previous = li.previousElementSibling as HTMLElement | null;
-        const next = li.nextElementSibling as HTMLElement | null;
-        li.remove();
-        content = htmlToMarkdown(root);
-        recordHistoryFrom(before);
-        scheduleAutosave();
-        const target = (previous ?? next) as HTMLElement | null;
-        if (target) {
-          const targetText = isTask
-            ? (target.querySelector<HTMLElement>(".md-task-text") ?? target)
-            : target;
-          placeReaderCaretAt(targetText, true);
-        }
-      } else {
-        const paragraph = document.createElement("p");
-        paragraph.appendChild(document.createElement("br"));
-        list.replaceWith(paragraph);
-        content = htmlToMarkdown(root);
-        recordHistoryFrom(before);
-        scheduleAutosave();
-        placeReaderCaretAt(paragraph, true);
-      }
+      const paragraph = liftEmptyItem(li);
+      content = htmlToMarkdown(root);
+      recordHistoryFrom(before);
+      scheduleAutosave();
+      placeReaderCaretAt(paragraph, false);
+      rememberReaderPosition();
       return true;
     }
     event.preventDefault();
     try {
+      // A browser can leave typed text in the item itself, beside the box. When
+      // the caret sits after the text span, the item is split at the caret.
+      let container: HTMLElement = textEl;
       if (isTask && !textEl.contains(range.startContainer) && range.startContainer !== textEl) {
-        return false;
+        const probe = document.createRange();
+        probe.selectNodeContents(textEl);
+        if (probe.comparePoint(range.startContainer, range.startOffset) <= 0) return false;
+        container = li;
       }
       const tailRange = document.createRange();
       tailRange.setStart(range.startContainer, range.startOffset);
-      tailRange.setEnd(textEl, textEl.childNodes.length);
+      tailRange.setEnd(container, container.childNodes.length);
       const tail = tailRange.extractContents();
       const nextItem = document.createElement("li");
       if (li.classList.contains("md-nested")) nextItem.classList.add("md-nested");
@@ -3516,6 +3893,7 @@
         check.setAttribute("role", "checkbox");
         check.setAttribute("aria-checked", "false");
         check.setAttribute("title", "تحديد كمكتمل");
+        check.contentEditable = "false";
         const text = document.createElement("span");
         text.className = "md-task-text";
         text.appendChild(tail);
@@ -3548,6 +3926,27 @@
       !event.altKey &&
       !event.isComposing &&
       handleReaderListEnter(event)
+    ) {
+      return;
+    }
+    if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.isComposing &&
+      handleReaderBlockEnter(event)
+    ) {
+      return;
+    }
+    if (
+      event.key === "Backspace" &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      handleReaderEmptyTaskBackspace(event)
     ) {
       return;
     }
@@ -3666,14 +4065,22 @@
     sourcePeek = "";
     // The picture nodes are rebuilt, so any earlier pick is gone with them.
     selectedImage = null;
+    // A redraw must not throw the reader back to the top of a long note, nor
+    // lose the caret a toolbar button left behind.
+    const scrollTop = readerEl?.scrollTop ?? 0;
+    const keepCaret =
+      readerEl && document.activeElement === readerEl ? captureReaderCaret() : null;
     const html = renderMarkdown(content, imageAssets);
     previewHtml = html;
     // Svelte skips {@html} when the string is unchanged. Typing in the preview
     // changes the DOM while previewHtml stays old, so an undo back to the old
     // text (often empty) must write the DOM itself or stale lines stay visible.
     if (readerEl && readerEl.innerHTML !== html) readerEl.innerHTML = html;
+    if (readerEl) readerEl.scrollTop = scrollTop;
     previewRevision += 1;
     void tick().then(() => {
+      if (readerEl && Math.abs(readerEl.scrollTop - scrollTop) > 1) readerEl.scrollTop = scrollTop;
+      if (keepCaret && preview && readerEl) restoreReaderCaret(keepCaret);
       layoutImages();
       void refreshReader();
     });
@@ -4448,9 +4855,21 @@
             on:paste={onReaderPaste}
             on:focus={() => (readerEditing = true)}
             on:blur={() => {
+              rememberReaderPosition();
+              const place = captureReaderCaret();
+              const keepScroll = readerEl?.scrollTop ?? 0;
               readerEditing = false;
               sourcePeek = "";
               if (dirty) void saveNow();
+              // Leaving the note redraws it; the caret and the scroll go back,
+              // so coming back finds the same place. Focus is not stolen.
+              if (place) {
+                void tick().then(() => {
+                  if (!preview || htmlPreview || !readerEl) return;
+                  readerEl.scrollTop = keepScroll;
+                  restoreReaderCaret(place, false, false);
+                });
+              }
             }}
           >
             {@html previewHtml}
@@ -5124,11 +5543,11 @@
     padding: 24px 34px 70px;
     background: var(--bg);
     line-height: var(--read-line);
-    font-size: 1.02em;
+    font-size: 1.06em;
     overflow-wrap: anywhere;
     /* One knob for the gap between paragraphs and blocks, so the note keeps
        the same rhythm everywhere. */
-    --read-gap: 0.65em;
+    --read-gap: 0.95em;
   }
 
   .reader[contenteditable="true"] {
@@ -5155,22 +5574,43 @@
   .reader :global(h4),
   .reader :global(h5),
   .reader :global(h6) {
-    margin: 1.2em 0 0.45em;
-    line-height: 1.45;
+    margin: 1.5em 0 0.55em;
+    line-height: 1.4;
+    color: var(--text);
   }
 
   .reader :global(h1) {
-    font-size: 1.7em;
+    font-size: 1.75em;
+    font-weight: 800;
     border-bottom: 1px solid var(--border);
     padding-bottom: 0.25em;
   }
 
   .reader :global(h2) {
-    font-size: 1.38em;
+    font-size: 1.45em;
+    font-weight: 800;
   }
 
   .reader :global(h3) {
-    font-size: 1.18em;
+    font-size: 1.24em;
+    font-weight: 700;
+  }
+
+  .reader :global(h4) {
+    font-size: 1.1em;
+    font-weight: 700;
+  }
+
+  .reader :global(h5) {
+    font-size: 1em;
+    font-weight: 700;
+  }
+
+  .reader :global(h6) {
+    font-size: 0.92em;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    color: var(--text-muted);
   }
 
   .reader :global(p) {
@@ -5423,30 +5863,44 @@
   .reader :global(a) {
     color: var(--accent);
     text-decoration: underline;
+    text-decoration-thickness: 1px;
     text-underline-offset: 3px;
   }
 
-  .reader :global(strong) {
-    color: var(--text);
-    font-weight: 700;
+  .reader :global(a:hover) {
+    background: var(--accent-soft);
+    border-radius: 3px;
   }
 
-  .reader :global(em) {
-    color: var(--text-muted);
+  .reader :global(strong),
+  .reader :global(b) {
+    color: var(--text);
+    font-weight: 800;
+  }
+
+  .reader :global(em),
+  .reader :global(i) {
+    color: var(--text);
+    font-style: italic;
   }
 
   .reader :global(del) {
     color: var(--text-faint);
+    text-decoration: line-through;
   }
 
   .reader :global(ul),
   .reader :global(ol) {
     margin: 0 0 var(--read-gap);
-    padding-inline-start: 1.5em;
+    padding-inline-start: 1.6em;
   }
 
   .reader :global(li) {
-    margin: 0.15em 0;
+    margin: 0.3em 0;
+  }
+
+  .reader :global(li::marker) {
+    color: var(--accent);
   }
 
   .reader :global(li.md-nested) {
@@ -5496,6 +5950,22 @@
     margin-top: 4px;
     flex: 0 0 auto;
     cursor: pointer;
+    /* The box is not a place to type, so it never takes the caret. */
+    user-select: none;
+  }
+
+  /* The task text fills the rest of the row, so a click anywhere beside the box
+     puts the caret in it; an empty task shows a hint of its own. */
+  .reader :global(.md-task-text) {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 1.5em;
+  }
+
+  .reader :global(.md-task-text:empty::before) {
+    content: "اكتب المهمة…";
+    color: var(--text-faint);
+    pointer-events: none;
   }
 
   .reader :global(.md-check:not(.on):hover) {

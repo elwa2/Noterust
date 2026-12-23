@@ -10,6 +10,7 @@ export type View =
   | "board"
   | "html"
   | "code"
+  | "notepad"
   | "settings"
   | "trash";
 
@@ -350,6 +351,7 @@ export function restoreView(saved: string | undefined | null) {
     "board",
     "html",
     "code",
+    "notepad",
     "settings",
     "trash",
   ];

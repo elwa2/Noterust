@@ -29,6 +29,7 @@
   import SnippetsView from "./components/SnippetsView.svelte";
   import WhiteboardView from "./components/WhiteboardView.svelte";
   import HtmlView from "./components/HtmlView.svelte";
+  import NotepadView from "./components/NotepadView.svelte";
   import CodeLab from "./components/CodeLab.svelte";
   import SettingsView from "./components/SettingsView.svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
@@ -900,6 +901,8 @@
     <HtmlView />
   {:else if $view === "code"}
     <CodeLab />
+  {:else if $view === "notepad"}
+    <NotepadView />
   {:else if $view === "settings"}
     <SettingsView />
   {/if}

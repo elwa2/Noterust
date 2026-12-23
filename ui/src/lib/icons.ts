@@ -3,6 +3,8 @@
 export const ICONS: Record<string, string> = {
   notes:
     '<rect x="3.4" y="2.8" width="13.2" height="14.4" rx="2.2"/><path d="M6.6 7h6.8M6.6 10h6.8M6.6 13h4.2"/>',
+  notepad:
+    '<path d="M4.9 3.1h5.6l4.6 4.6v9.2H4.9z"/><path d="M10.5 3.1v4.6h4.6M7.3 11h5.4M7.3 13.6h3.4"/>',
   folder:
     '<path d="M2.7 6.3c0-1 .8-1.9 1.9-1.9h3.2l1.8 1.9h6c1 0 1.9.8 1.9 1.9v6.2c0 1-.9 1.9-1.9 1.9H4.6c-1.1 0-1.9-.9-1.9-1.9z"/>',
   folderPlus:

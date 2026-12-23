@@ -146,6 +146,12 @@
 
     <section>
       <div class="section-title">المتابعة</div>
+      {#if visible("notepad")}
+        <button class="item" title="المفكرة" class:active={$view === "notepad"} on:click={() => store.setView("notepad")}>
+          <span class="icon"><Icon name="notepad" /></span>
+          <span class="label">المفكرة</span>
+        </button>
+      {/if}
       {#if visible("tasks")}
         <button class="item" title="المهام" class:active={$view === "tasks"} on:click={() => store.setView("tasks")}>
           <span class="icon"><Icon name="tasks" /></span>

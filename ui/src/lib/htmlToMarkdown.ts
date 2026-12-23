@@ -87,8 +87,18 @@ function listBlock(list: Element): string {
     if (item.classList.contains("md-task")) {
       const check = item.querySelector(".md-check");
       const done = !!check && check.classList.contains("on");
-      const text = item.querySelector(".md-task-text") ?? item;
-      body = `[${done ? "x" : " "}] ${inline(text).trim()}`;
+      // Every child but the box counts: a browser can put typed text straight
+      // into the item, beside the non-editable box, and reading only
+      // `.md-task-text` threw that text away on the next redraw.
+      const parts: string[] = [];
+      for (let child = item.firstChild; child; child = child.nextSibling) {
+        if (child.nodeType === Node.ELEMENT_NODE) {
+          const el = child as HTMLElement;
+          if (el.classList.contains("md-check") || el.classList.contains("md-fold")) continue;
+        }
+        parts.push(inline(child));
+      }
+      body = `[${done ? "x" : " "}] ${parts.join("").trim()}`;
     } else {
       body = inline(item).trim();
     }
