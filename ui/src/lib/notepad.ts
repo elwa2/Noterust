@@ -337,7 +337,7 @@ export async function refreshNotepadFiles(): Promise<void> {
           // The app closed before the last edit reached the disk: keep the
           // local draft and write it now instead of losing the edit.
           if (!file.truncated && !tab.truncated) scheduleDiskSave(tab.id);
-          continue;
+          return;
         }
         patchTab(tab.id, {
           path: file.path,
