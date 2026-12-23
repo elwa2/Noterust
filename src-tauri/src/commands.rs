@@ -1256,6 +1256,124 @@ pub async fn save_file_as(
     .await
 }
 
+/// A plain text file opened in the Notepad view: no note row is created.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotepadFile {
+    pub path: String,
+    pub name: String,
+    pub text: String,
+    pub encoding: String,
+    pub line_ending: String,
+    pub bytes: u64,
+    pub truncated: bool,
+}
+
+fn file_display_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("ملف")
+        .to_string()
+}
+
+#[tauri::command]
+pub async fn read_notepad_file(path: String) -> Result<NotepadFile, String> {
+    let file_path = PathBuf::from(&path);
+    let name = file_display_name(&file_path);
+    let shown_path = file_path.to_string_lossy().to_string();
+    let payload = blocking(move || load_file(&file_path)).await?;
+    Ok(NotepadFile {
+        path: shown_path,
+        name,
+        text: payload.text,
+        encoding: payload.encoding,
+        line_ending: payload.line_ending,
+        bytes: payload.bytes,
+        truncated: payload.truncated,
+    })
+}
+
+#[tauri::command]
+pub async fn save_notepad_file(
+    path: String,
+    text: String,
+    encoding: Option<String>,
+    line_ending: Option<String>,
+) -> Result<String, String> {
+    blocking(move || {
+        noterust_fileio::write_atomic(
+            Path::new(&path),
+            &text,
+            encoding.as_deref().unwrap_or("UTF-8"),
+            line_ending.as_deref().unwrap_or("CRLF"),
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(path)
+    })
+    .await
+}
+
+/// Save dialog for the Notepad: it opens in the user's Desktop folder, and the
+/// user can pick any other folder from there.
+#[tauri::command]
+pub async fn save_notepad_as(
+    text: String,
+    suggested_name: Option<String>,
+    encoding: Option<String>,
+    line_ending: Option<String>,
+) -> Result<Option<String>, String> {
+    blocking(move || {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("حفظ المفكرة باسم")
+            .set_file_name(suggested_name.as_deref().unwrap_or("مفكرة.txt"));
+        if let Some(dirs) = directories::UserDirs::new() {
+            let desktop = dirs
+                .desktop_dir()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| dirs.home_dir().to_path_buf());
+            if desktop.is_dir() {
+                dialog = dialog.set_directory(&desktop);
+            }
+        }
+        let Some(path) = dialog
+            .add_filter("نص", &["txt"])
+            .add_filter("كل الملفات", &["*"])
+            .save_file()
+        else {
+            return Ok(None);
+        };
+        noterust_fileio::write_atomic(
+            &path,
+            &text,
+            encoding.as_deref().unwrap_or("UTF-8"),
+            line_ending.as_deref().unwrap_or("CRLF"),
+        )
+        .map_err(|err| err.to_string())?;
+        Ok(Some(path.to_string_lossy().to_string()))
+    })
+    .await
+}
+
+/// Picks a file path only, so the UI can send it to the Notepad or to Notes.
+#[tauri::command]
+pub async fn pick_file_path() -> Result<Option<String>, String> {
+    blocking(|| {
+        let path = rfd::FileDialog::new()
+            .set_title("فتح ملف")
+            .add_filter(
+                "كل الملفات النصية",
+                &[
+                    "txt", "log", "md", "json", "xml", "csv", "ini", "cfg", "bat", "ps1",
+                    "sh", "rs", "html", "css", "js", "ts", "sql",
+                ],
+            )
+            .add_filter("كل الملفات", &["*"])
+            .pick_file();
+        Ok(path.map(|path| path.to_string_lossy().to_string()))
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn export_note_file(
     state: State<'_, AppState>,

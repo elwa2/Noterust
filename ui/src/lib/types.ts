@@ -156,6 +156,16 @@ export interface OpenedFile {
   truncated: boolean;
 }
 
+export interface NotepadFile {
+  path: string;
+  name: string;
+  text: string;
+  encoding: string;
+  lineEnding: string;
+  bytes: number;
+  truncated: boolean;
+}
+
 export interface BackupEntry {
   name: string;
   path: string;

@@ -41,6 +41,7 @@
   $: retention = $settings["trash_retention_days"] ?? "30";
   $: backupRetention = $settings["backup_retention"] ?? "14";
   $: currency = $settings["default_currency"] ?? "EGP";
+  $: notepadExts = $settings["notepad_extensions"] ?? "txt";
 
   onMount(async () => {
     await Promise.all([loadInfo(), loadShellState()]);
@@ -412,6 +413,24 @@
         <div class="card">
           <h3>النظام</h3>
           <div class="row-field">
+            <label for="notepad-exts">امتدادات الملفات التي تفتح في المفكرة</label>
+            <input
+              id="notepad-exts"
+              type="text"
+              dir="ltr"
+              placeholder="txt"
+              value={notepadExts}
+              on:change={(event) =>
+                save("notepad_extensions", (event.currentTarget as HTMLInputElement).value)}
+            />
+          </div>
+          <p class="faint">
+            اكتب الامتدادات مفصولة بفاصلة، مثل <bdi dir="ltr">txt, log</bdi>. افتح ملف
+            <bdi dir="ltr">.txt</bdi> من سطح المكتب فيفتح في المفكرة مباشرة، أما
+            <bdi dir="ltr">.md</bdi> وغيره فيفتح في الملاحظات كالمعتاد. اتركه فارغاً ليفتح
+            كل شيء في الملاحظات.
+          </p>
+          <div class="row-field">
             <label for="default-editor">
               تسجيل NoteRust لفتح ملفات txt / log / md / csv
             </label>
@@ -623,7 +642,8 @@
   }
 
   .row-field select,
-  .row-field input[type="number"] {
+  .row-field input[type="number"],
+  .row-field input[type="text"] {
     width: 190px;
   }
 

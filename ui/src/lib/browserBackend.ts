@@ -1085,6 +1085,25 @@ function handle(command: string, args: Args): unknown {
     }
     case "save_file_as":
       return `(معاينة المتصفح) ${args.suggestedName ?? "ملف.txt"}`;
+    case "read_notepad_file": {
+      const path = String(args.path ?? "");
+      const name = path.split(/[\\/]/).pop() || "ملف";
+      return {
+        path,
+        name,
+        text: `(معاينة المتصفح — محتوى ${name} غير متاح)\n`,
+        encoding: "UTF-8",
+        lineEnding: "CRLF",
+        bytes: 0,
+        truncated: false,
+      };
+    }
+    case "save_notepad_file":
+      return String(args.path ?? "");
+    case "save_notepad_as":
+      return String(args.suggestedName ?? "مفكرة.txt");
+    case "pick_file_path":
+      return null;
     case "export_note_file":
       return `(معاينة المتصفح) ${state.notes.find((note) => note.id === Number(args.id))?.title ?? "ملاحظة"}.md`;
     case "stop_watching":

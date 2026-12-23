@@ -11,6 +11,7 @@ import type {
   Note,
   NoteSummary,
   NoteVersion,
+  NotepadFile,
   OpenedFile,
   SearchHit,
   Snippet,
@@ -166,6 +167,16 @@ export const api = {
   openFileDialog: () => call<OpenedFile | null>("open_file_dialog"),
   openStartupFiles: () => call<string[]>("open_startup_files"),
   saveExternalFile: (id: number, text: string) => call<Note>("save_external_file", { id, text }),
+  readNotepadFile: (path: string) => call<NotepadFile>("read_notepad_file", { path }),
+  saveNotepadFile: (path: string, text: string, encoding?: string, lineEnding?: string) =>
+    call<string>("save_notepad_file", { path, text, encoding, lineEnding }),
+  saveNotepadAs: (
+    text: string,
+    suggestedName?: string,
+    encoding?: string,
+    lineEnding?: string,
+  ) => call<string | null>("save_notepad_as", { text, suggestedName, encoding, lineEnding }),
+  pickFilePath: () => call<string | null>("pick_file_path"),
   saveFileAs: (
     text: string,
     suggestedName?: string,

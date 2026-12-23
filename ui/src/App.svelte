@@ -17,6 +17,7 @@
     listHidden,
   } from "./lib/store";
   import { sendEditorCommand } from "./lib/bus";
+  import * as notepad from "./lib/notepad";
   import { shortcutKey } from "./lib/keys";
   import { sidebarPrefs, setSidebarCollapsed } from "./lib/sidebarPrefs";
   import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
@@ -399,7 +400,9 @@
       await store.openNote(pendingNote);
     }
     void api.uiReady("notes").catch(() => undefined);
-    void settingsReady.catch(() => undefined);
+    // The notepad extension setting decides where a launched file goes.
+    await settingsReady.catch(() => undefined);
+    await notepad.refreshNotepadFiles();
     await openPendingFiles();
     void appWindow
       .isMaximized()
@@ -496,7 +499,8 @@
     }
     if (ctrl && key === "n") {
       event.preventDefault();
-      void store.createNote();
+      if ($view === "notepad") notepad.newNotepadTab();
+      else void store.createNote();
       return;
     }
     if (ctrl && key === "o") {
@@ -511,17 +515,20 @@
     }
     if (ctrl && key === "w") {
       event.preventDefault();
-      if ($activeTab !== null) void store.closeTab($activeTab);
+      if ($view === "notepad") notepad.closeActiveNotepadTab();
+      else if ($activeTab !== null) void store.closeTab($activeTab);
       return;
     }
     if (ctrl && key === "tab") {
       event.preventDefault();
-      cycleTab(event.shiftKey ? -1 : 1);
+      if ($view === "notepad") notepad.cycleNotepadTab(event.shiftKey ? -1 : 1);
+      else cycleTab(event.shiftKey ? -1 : 1);
       return;
     }
     if (ctrl && key === "s") {
       event.preventDefault();
-      sendEditorCommand(event.shiftKey ? "save-as" : "save");
+      if ($view === "notepad") void notepad.saveActive(event.shiftKey);
+      else sendEditorCommand(event.shiftKey ? "save-as" : "save");
       return;
     }
     if (ctrl && key === "e" && notesMode) {
@@ -605,11 +612,10 @@
 
   async function openFile() {
     try {
-      const opened = await api.openFileDialog();
-      if (opened) {
-        await store.openNote(opened.noteId);
-        await store.refreshAll();
-      }
+      const path = await api.pickFilePath();
+      if (!path) return;
+      const opened = await openExternalFile(path);
+      if (opened && !notepad.opensInNotepad(path)) await store.refreshAll();
     } catch (error) {
       store.toast(store.errorMessage(error), "error");
     }
@@ -634,7 +640,12 @@
    * drag-and-drop all behave exactly the same.
    */
   async function openExternalFile(path: string): Promise<boolean> {
+    // Plain text files go to the Notepad view; other files stay in Notes.
+    if (notepad.opensInNotepad(path)) {
+      return await notepad.openNotepadPath(path);
+    }
     try {
+      if ($view === "notepad") await store.setView("notes");
       const opened = await api.openPath(path);
       // The same file must never open twice: focus the tab that holds it.
       const existing = $tabs.find(
