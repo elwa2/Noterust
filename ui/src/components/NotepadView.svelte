@@ -177,9 +177,25 @@
       <span>UTF-8</span>
     </footer>
   {:else}
-    <div class="empty">
-      <p class="muted">لا توجد مفكرات مفتوحة.</p>
-      <button class="btn" on:click={() => notepad.newNotepadTab()}>فتح مفكرة جديدة</button>
+    <!-- Clicking anywhere in the empty area opens a new notepad right away. -->
+    <div
+      class="empty"
+      role="button"
+      tabindex="0"
+      aria-label="فتح مفكرة جديدة"
+      title="اضغط في أي مكان لفتح مفكرة جديدة"
+      on:click={() => notepad.newNotepadTab()}
+      on:keydown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          notepad.newNotepadTab();
+        }
+      }}
+    >
+      <p class="muted">لا توجد مفكرات مفتوحة — اضغط في أي مكان لفتح مفكرة جديدة</p>
+      <button class="btn" on:click|stopPropagation={() => notepad.newNotepadTab()}>
+        فتح مفكرة جديدة
+      </button>
     </div>
   {/if}
 </section>
@@ -365,6 +381,12 @@
     align-items: center;
     justify-content: center;
     gap: 10px;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .empty:hover p {
+    color: var(--text);
   }
 
   .status {

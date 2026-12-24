@@ -44,6 +44,11 @@ pub struct AppState {
     pub compact_restore: Arc<Mutex<Option<CompactGeometry>>>,
     /// Latest HTML playground document served to the preview frame.
     pub html_preview: Arc<Mutex<String>>,
+    /// Set when Ctrl was held while the app was launched (or a second time).
+    pub sticky_request: AtomicBool,
+    /// True while the main window is hidden by a Ctrl launch: closing the last
+    /// sticky window then ends the app instead of showing the main window.
+    pub sticky_launch_only: AtomicBool,
 }
 
 impl AppState {
@@ -1787,6 +1792,46 @@ pub async fn list_sticky_notes(state: State<'_, AppState>) -> Result<Vec<i64>, S
     db_call(db, |db| open_sticky_list(db)).await
 }
 
+/// True once when the app was started (or launched again) with Ctrl held, so
+/// the UI opens the sticky windows directly instead of the main window.
+#[tauri::command]
+pub fn take_sticky_request(state: State<'_, AppState>) -> bool {
+    state.sticky_request.swap(false, Ordering::Relaxed)
+}
+
+/// Called after a sticky window is destroyed. When the main window is hidden
+/// and no sticky window is left, a Ctrl launch ends the app; a hidden main
+/// window from a running session comes back into view.
+pub(crate) fn after_sticky_closed(app: &AppHandle, closed_label: &str) {
+    if !closed_label.starts_with("sticky-") {
+        return;
+    }
+    let remaining = app
+        .webview_windows()
+        .keys()
+        .filter(|name| name.starts_with("sticky-") && name.as_str() != closed_label)
+        .count();
+    if remaining > 0 {
+        return;
+    }
+    let Some(main) = app.get_webview_window("main") else {
+        return;
+    };
+    if main.is_visible().unwrap_or(true) {
+        return;
+    }
+    let launch_only = app
+        .try_state::<AppState>()
+        .map(|state| state.sticky_launch_only.load(Ordering::Relaxed))
+        .unwrap_or(false);
+    if launch_only {
+        app.exit(0);
+        return;
+    }
+    let _ = main.show();
+    let _ = main.set_focus();
+}
+
 /// Forgets a sticky window that closed, however it was closed.
 pub(crate) fn forget_sticky_window(app: &AppHandle, label: &str) {
     let Some(note_id) = label
@@ -2116,6 +2161,9 @@ pub fn ui_ready(state: State<'_, AppState>, stage: String) -> u64 {
         .unwrap_or(0);
     tracing::info!(stage = %stage, ms = ms, "ui ready");
     if stage == "window" {
+        // The frontend calls this when it really shows the main window; after
+        // that, closing the last sticky window brings the main window back.
+        state.sticky_launch_only.store(false, Ordering::Relaxed);
         if let Some(window) = state.app.get_webview_window("main") {
             let _ = window.show();
             let _ = window.set_focus();

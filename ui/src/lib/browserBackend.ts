@@ -1142,6 +1142,8 @@ function handle(command: string, args: Args): unknown {
       return null;
     case "list_sticky_notes":
       return [];
+    case "take_sticky_request":
+      return false;
     case "open_note_in_main":
       return null;
     case "take_pending_note":

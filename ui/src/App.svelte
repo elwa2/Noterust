@@ -9,6 +9,7 @@
     tabs,
     activeTab,
     activeNote,
+    notes,
     sortBy,
     activeFolder,
     toasts,
@@ -51,6 +52,64 @@
     calcOpen = true;
   }
   let themeMedia: MediaQueryList | null = null;
+
+  // ---- Ctrl launch: open the sticky notes directly -------------------------
+  /** Whether the app was started with Ctrl held (Rust answers once). */
+  let stickyRequest: Promise<boolean> = Promise.resolve(false);
+  /** Resolves when the first sticky attempt is over (or was not requested). */
+  let stickyAttemptDone: Promise<void> = Promise.resolve();
+  let resolveStickyAttempt: (() => void) | null = null;
+  let stickyWanted = false;
+  /** True when only sticky windows are shown and the main window stays hidden. */
+  let stickyOnly = false;
+
+  /** Opens the saved sticky notes, or one for the last note (or a new note).
+      Returns true when at least one sticky window is open. */
+  async function enterStickyOnly(hideMain: boolean): Promise<boolean> {
+    let opened = false;
+    try {
+      const ids = await api.listStickyNotes();
+      for (const id of ids) {
+        try {
+          await api.openStickyNote(id);
+          opened = true;
+        } catch {
+          /* one broken note must not stop the rest */
+        }
+      }
+      if (!opened) {
+        let target = $activeTab ?? $tabs[$tabs.length - 1]?.id ?? null;
+        if (target === null) {
+          const first = $notes[0];
+          if (first) {
+            await store.openNote(first.id, true);
+            target = first.id;
+          }
+        }
+        if (target === null) {
+          const created = await store.createNote();
+          target = created?.id ?? null;
+        }
+        if (target !== null) {
+          await api.openStickyNote(target);
+          opened = true;
+        }
+      }
+    } catch {
+      opened = false;
+    }
+    if (opened) {
+      stickyOnly = true;
+      if (hideMain) {
+        try {
+          await appWindow.hide();
+        } catch {
+          /* the window may already be hidden */
+        }
+      }
+    }
+    return opened;
+  }
 
   // Drag-and-drop file support.
   let dragOver = false;
@@ -254,10 +313,22 @@
     themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
     themeMedia.addEventListener("change", applyTheme);
     // The window is created hidden, so nobody ever sees an unpainted black
-    // frame: the first painted frame reveals it.
+    // frame: the first painted frame reveals it. A Ctrl launch keeps it
+    // hidden and shows only the sticky notes instead.
+    stickyAttemptDone = new Promise<void>((resolve) => (resolveStickyAttempt = resolve));
+    stickyRequest = api.takeStickyRequest().catch(() => false);
     let revealed = false;
-    const revealWindow = () => {
+    const revealWindow = async () => {
       if (revealed) return;
+      const wantSticky = await stickyRequest;
+      if (wantSticky) {
+        stickyWanted = true;
+        await stickyAttemptDone;
+        if (stickyOnly) {
+          revealed = true;
+          return;
+        }
+      }
       revealed = true;
       void api.uiReady("window").catch(() => undefined);
     };
@@ -266,6 +337,11 @@
     // on them alone.
     setTimeout(revealWindow, 250);
     void bootstrap();
+    // Safety net: a slow or broken start must never leave the hidden window
+    // without its sticky notes either.
+    setTimeout(() => {
+      if (!stickyOnly) resolveStickyAttempt?.();
+    }, 3500);
 
     const unlisteners = [
       listen<number>("file-changed", (event) => store.fileChangeNotice.set(event.payload)),
@@ -275,6 +351,8 @@
         void store.openNote(event.payload);
       }),
       listen("new-note", () => void store.createNote()),
+      // Another launch with Ctrl held while the app was already running.
+      listen("sticky-mode", () => void enterStickyOnly(true)),
     ];
 
     // Tauri v2 native drag-and-drop: receives real file paths from the OS.
@@ -360,6 +438,8 @@
     // The settings only shape how the next paint looks, so the note data starts
     // loading in the same tick instead of waiting for them.
     const settingsReady = store.loadSettings().then(applyTheme);
+    const wantSticky = await stickyRequest.catch(() => false);
+    if (wantSticky) stickyWanted = true;
 
     const session = store.loadSession();
     if (session) {
@@ -378,7 +458,7 @@
     // Anything narrower than the normal minimum can only come from an older
     // session that ended small without the saved flag: put it back to normal.
     else if (window.innerWidth < 880) void leaveStickyWindow();
-    void store.reopenStickyNotes();
+    if (!wantSticky) void store.reopenStickyNotes();
 
     if (session?.tabs?.length) {
       // Every tab is restored in one batch: waiting for each note in turn added
@@ -394,6 +474,16 @@
     }
 
     await listReady;
+    if (wantSticky) {
+      // Sticky-only launch: skip the main window and show the sticky notes.
+      try {
+        await enterStickyOnly(false);
+      } finally {
+        resolveStickyAttempt?.();
+      }
+    } else {
+      resolveStickyAttempt?.();
+    }
     const pendingNote = await api.takePendingNote().catch(() => null);
     if (pendingNote !== null) {
       await store.setView("notes");

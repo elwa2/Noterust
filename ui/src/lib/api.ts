@@ -198,6 +198,7 @@ export const api = {
   openStickyNote: (noteId: number) => call<void>("open_sticky_note", { noteId }),
   closeStickyNote: () => call<void>("close_sticky_note"),
   listStickyNotes: () => call<number[]>("list_sticky_notes"),
+  takeStickyRequest: () => call<boolean>("take_sticky_request"),
   openNoteInMain: (noteId: number) => call<void>("open_note_in_main", { noteId }),
   takePendingNote: () => call<number | null>("take_pending_note"),
   /** Opens an http(s) address in the system's default browser. */

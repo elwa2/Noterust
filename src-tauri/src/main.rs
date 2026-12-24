@@ -14,6 +14,7 @@ mod registry;
 mod watcher;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::{Emitter, Manager};
@@ -25,6 +26,29 @@ use paths::Paths;
 
 /// When the process started, so the UI can report a real cold-start time.
 pub static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// True when Ctrl is held down right now. Holding Ctrl while the app starts
+/// (or while it is launched a second time) opens the sticky notes directly.
+#[cfg(windows)]
+fn ctrl_held() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetAsyncKeyState(vk: i32) -> i16;
+    }
+    const VK_CONTROL: i32 = 0x11;
+    const VK_LCONTROL: i32 = 0xA2;
+    const VK_RCONTROL: i32 = 0xA3;
+    unsafe {
+        (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_LCONTROL) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(VK_RCONTROL) as u16 & 0x8000) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn ctrl_held() -> bool {
+    false
+}
 
 /// Files passed on the command line (e.g. "Open with"), ignoring flags.
 fn file_args() -> Vec<String> {
@@ -160,6 +184,10 @@ fn main() {
     // connection on its own thread instead of holding the window back.
     spawn_daily_backup(&paths);
     spawn_trash_purge(&paths);
+    let ctrl_sticky = ctrl_held();
+    if ctrl_sticky {
+        tracing::info!("Ctrl held at launch: opening the sticky notes directly");
+    }
     let pending: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(file_args()));
     let pending_for_plugin = pending.clone();
     let paths_for_state = paths.clone();
@@ -203,6 +231,7 @@ fn main() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
                 commands::forget_sticky_window(window.app_handle(), window.label());
+                commands::after_sticky_closed(window.app_handle(), window.label());
             }
         })
         .plugin(tauri_plugin_single_instance::init(
@@ -224,6 +253,22 @@ fn main() {
                     }
                     let _ = app.emit("open-files", ());
                 }
+                if ctrl_held() {
+                    // Launched again with Ctrl held: open the sticky notes
+                    // directly instead of bringing the main window forward.
+                    if let Some(state) = app.try_state::<AppState>() {
+                        state.sticky_request.store(true, Ordering::Relaxed);
+                    }
+                    if app.get_webview_window("main").is_some() {
+                        let _ = app.emit_to("main", "sticky-mode", ());
+                    } else if let Err(err) = commands::recreate_main_window(app) {
+                        tracing::error!("failed to reopen main window: {err}");
+                    }
+                    return;
+                }
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.sticky_launch_only.store(false, Ordering::Relaxed);
+                }
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.show();
                     let _ = window.unminimize();
@@ -244,6 +289,8 @@ fn main() {
                 pending_note: Arc::new(Mutex::new(None)),
                 compact_restore: Arc::new(Mutex::new(None)),
                 html_preview: Arc::new(Mutex::new(String::new())),
+                sticky_request: AtomicBool::new(ctrl_sticky),
+                sticky_launch_only: AtomicBool::new(ctrl_sticky),
             };
             app.manage(state);
 
@@ -257,6 +304,13 @@ fn main() {
                     .name("reveal-fallback".to_string())
                     .spawn(move || {
                         std::thread::sleep(std::time::Duration::from_millis(2500));
+                        let sticky_only = handle
+                            .try_state::<AppState>()
+                            .map(|state| state.sticky_launch_only.load(Ordering::Relaxed))
+                            .unwrap_or(false);
+                        if sticky_only {
+                            return;
+                        }
                         if let Some(window) = handle.get_webview_window("main") {
                             if !window.is_visible().unwrap_or(true) {
                                 let _ = window.show();
@@ -384,6 +438,7 @@ fn main() {
             commands::open_sticky_note,
             commands::close_sticky_note,
             commands::list_sticky_notes,
+            commands::take_sticky_request,
             commands::open_note_in_main,
             commands::take_pending_note,
             commands::save_board,
