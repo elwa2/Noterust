@@ -16,6 +16,7 @@
     | "arrow"
     | "line"
     | "draw"
+    | "pen"
     | "text"
     | "sticky"
     | "todo"
@@ -35,7 +36,7 @@
 
   interface Shape {
     id: number;
-    type: Tool | "mindedge";
+    type: Tool | "mindedge" | "path" | "merged";
     x: number;
     y: number;
     x2: number;
@@ -48,6 +49,11 @@
     items?: TodoItem[];
     from?: number;
     to?: number;
+    /** Pen anchors, with one optional outgoing handle per anchor (relative offset). */
+    handles?: Point[];
+    closed?: boolean;
+    /** Children of a merged shape, stored relative to the shape origin. */
+    children?: Shape[];
   }
 
   interface EditorState {
@@ -70,6 +76,7 @@
     ["arrow", "→", "سهم (A)"],
     ["line", "─", "خط (L)"],
     ["draw", "✎", "رسم حر (P)"],
+    ["pen", "✒", "قلم البين (B)"],
     ["text", "A", "نص (T)"],
     ["sticky", "▦", "ملاحظة (N)"],
     ["todo", "☑", "قائمة مهام (U)"],
@@ -99,6 +106,11 @@
   let marquee: { x: number; y: number; x2: number; y2: number } | null = null;
   let panning: { sx: number; sy: number; ox: number; oy: number } | null = null;
   let draft: Shape | null = null;
+  let penNodes: Point[] = [];
+  let penHandles: Point[] = [];
+  let penHover: Point | null = null;
+  let penDragIndex: number | null = null;
+  let penSnapStart = false;
   let spaceHeld = false;
   let seq = 1;
   let undoStack: string[] = [];
@@ -116,6 +128,7 @@
   $: selectedShape = selection.size === 1 ? (shapes.find((s) => selection.has(s.id)) ?? null) : null;
   $: canUndo = undoStack.length > 0;
   $: canRedo = redoStack.length > 0;
+  $: canMerge = shapes.filter((shape) => selection.has(shape.id) && shape.type !== "mindedge").length >= 2;
 
   onMount(() => {
     void (async () => {
@@ -285,9 +298,18 @@
         h: Math.abs(a.y - b.y),
       };
     }
-    if (shape.type === "draw" && shape.points?.length) {
-      const xs = shape.points.map((p) => p.x);
-      const ys = shape.points.map((p) => p.y);
+    if ((shape.type === "draw" || shape.type === "path") && shape.points?.length) {
+      const xs: number[] = [];
+      const ys: number[] = [];
+      shape.points.forEach((point, index) => {
+        xs.push(point.x);
+        ys.push(point.y);
+        const handle = shape.type === "path" ? shape.handles?.[index] : undefined;
+        if (handle) {
+          xs.push(point.x - handle.x, point.x + handle.x);
+          ys.push(point.y - handle.y, point.y + handle.y);
+        }
+      });
       const x = Math.min(...xs);
       const y = Math.min(...ys);
       return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
@@ -366,6 +388,46 @@
     for (const shape of shapes) paint(ctx, shape);
     if (draft) paint(ctx, draft);
 
+    if (tool === "pen" && penNodes.length > 0) {
+      ctx.save();
+      const previewNodes = penHover && penDragIndex === null ? [...penNodes, penHover] : penNodes;
+      const previewHandles = [...penHandles, { x: 0, y: 0 }];
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = strokeWidth;
+      ctx.globalAlpha = 0.75;
+      tracePath(ctx, previewNodes, previewHandles, false);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.lineWidth = 1.4 / camera.z;
+      penNodes.forEach((node, index) => {
+        const handle = penHandles[index];
+        if (handle && (handle.x !== 0 || handle.y !== 0)) {
+          ctx.strokeStyle = "rgba(143,138,255,0.7)";
+          ctx.beginPath();
+          ctx.moveTo(node.x - handle.x, node.y - handle.y);
+          ctx.lineTo(node.x + handle.x, node.y + handle.y);
+          ctx.stroke();
+          ctx.fillStyle = "#8f8aff";
+          for (const sign of [-1, 1]) {
+            ctx.beginPath();
+            ctx.arc(node.x + sign * handle.x, node.y + sign * handle.y, 3 / camera.z, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        const size = (index === 0 && penSnapStart ? 6 : 4) / camera.z;
+        ctx.fillStyle = index === 0 ? (penSnapStart ? "#7bed9f" : "#ffffff") : "#8f8aff";
+        ctx.fillRect(node.x - size, node.y - size, size * 2, size * 2);
+      });
+      if (penSnapStart && penNodes.length >= 2) {
+        ctx.beginPath();
+        ctx.arc(penNodes[0].x, penNodes[0].y, 10 / camera.z, 0, Math.PI * 2);
+        ctx.strokeStyle = "#7bed9f";
+        ctx.lineWidth = 1.6 / camera.z;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
     if (selection.size > 0) {
       ctx.save();
       ctx.strokeStyle = "#8f8aff";
@@ -390,6 +452,36 @@
       ctx.strokeRect(x, y, Math.abs(marquee.x2 - marquee.x), Math.abs(marquee.y2 - marquee.y));
     }
     ctx.restore();
+  }
+
+  function distance(a: Point, b: Point): number {
+    return Math.hypot(a.x - b.x, a.y - b.y);
+  }
+
+  /** Traces a pen path: straight segment when both anchors have no handle, cubic curve otherwise. */
+  function tracePath(ctx: CanvasRenderingContext2D, points: Point[], handles: Point[] | undefined, closed: boolean) {
+    ctx.beginPath();
+    ctx.moveTo(points[0].x, points[0].y);
+    const count = points.length;
+    const segments = closed ? count : count - 1;
+    for (let index = 0; index < segments; index += 1) {
+      const a = points[index];
+      const b = points[(index + 1) % count];
+      const ha = handles?.[index];
+      const hb = handles?.[(index + 1) % count];
+      const haOn = !!ha && (ha.x !== 0 || ha.y !== 0);
+      const hbOn = !!hb && (hb.x !== 0 || hb.y !== 0);
+      if (haOn || hbOn) {
+        const c1x = a.x + (haOn && ha ? ha.x : 0);
+        const c1y = a.y + (haOn && ha ? ha.y : 0);
+        const c2x = b.x - (hbOn && hb ? hb.x : 0);
+        const c2y = b.y - (hbOn && hb ? hb.y : 0);
+        ctx.bezierCurveTo(c1x, c1y, c2x, c2y, b.x, b.y);
+      } else {
+        ctx.lineTo(b.x, b.y);
+      }
+    }
+    if (closed) ctx.closePath();
   }
 
   function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
@@ -449,6 +541,21 @@
         ctx.bezierCurveTo(a.x + bend, a.y, b.x - bend, b.y, b.x, b.y);
         ctx.stroke();
       }
+      ctx.restore();
+      return;
+    }
+
+    if (shape.type === "merged" && shape.children?.length) {
+      ctx.translate(shape.x, shape.y);
+      for (const child of shape.children) paint(ctx, child);
+      ctx.restore();
+      return;
+    }
+
+    if (shape.type === "path" && shape.points?.length) {
+      tracePath(ctx, shape.points, shape.handles, !!shape.closed);
+      if (shape.bg && shape.bg !== "transparent") ctx.fill();
+      ctx.stroke();
       ctx.restore();
       return;
     }
@@ -654,6 +761,19 @@
       return;
     }
 
+    if (tool === "pen") {
+      if (penNodes.length >= 2 && distance(point, penNodes[0]) <= 10 / camera.z) {
+        finishPen(true);
+        return;
+      }
+      penNodes = [...penNodes, point];
+      penHandles = [...penHandles, { x: 0, y: 0 }];
+      penDragIndex = penNodes.length - 1;
+      penSnapStart = false;
+      draw();
+      return;
+    }
+
     if (tool === "select") {
       const hit = hitTest(point);
       if (hit) {
@@ -783,6 +903,22 @@
       }
       return;
     }
+    if (tool === "pen") {
+      if (penDragIndex !== null && penNodes.length > 0) {
+        const node = penNodes[penNodes.length - 1];
+        const dx = point.x - node.x;
+        const dy = point.y - node.y;
+        const small = Math.hypot(dx, dy) < 3 / camera.z;
+        penHandles = penHandles.map((handle, index) =>
+          index === penDragIndex ? (small ? { x: 0, y: 0 } : { x: dx, y: dy }) : handle,
+        );
+      } else if (penNodes.length > 0) {
+        penHover = point;
+        penSnapStart = penNodes.length >= 2 && distance(point, penNodes[0]) <= 10 / camera.z;
+      }
+      draw();
+      return;
+    }
     if (draft) {
       if (draft.type === "draw") draft.points = [...(draft.points ?? []), point];
       else {
@@ -794,6 +930,13 @@
   }
 
   function onPointerUp() {
+    if (penDragIndex !== null) {
+      penDragIndex = null;
+      penSnapStart = false;
+      penHover = null;
+      draw();
+      return;
+    }
     if (panning) {
       panning = null;
       scheduleSave();
@@ -852,6 +995,16 @@
   }
 
   async function onDoubleClick(event: MouseEvent) {
+    if (tool === "pen") {
+      const last = penNodes[penNodes.length - 1];
+      const before = penNodes[penNodes.length - 2];
+      if (last && before && distance(last, before) <= 4 / camera.z) {
+        penNodes = penNodes.slice(0, -1);
+        penHandles = penHandles.slice(0, -1);
+      }
+      finishPen(false);
+      return;
+    }
     const point = toWorld(event.clientX, event.clientY);
     const hit = hitTest(point);
     if (!hit) return;
@@ -902,6 +1055,7 @@
   // ---------------------------------------------------------------- actions
 
   function setTool(next: Tool) {
+    if (tool === "pen" && next !== "pen") finishPen(false);
     tool = next;
     if (next !== "select") selection = new Set();
     draw();
@@ -946,6 +1100,103 @@
     selection = new Set(clones.map((shape) => shape.id));
     scheduleSave();
     draw();
+  }
+
+  // ------------------------------------------------------------------ pen tool
+
+  function resetPen() {
+    penNodes = [];
+    penHandles = [];
+    penHover = null;
+    penDragIndex = null;
+    penSnapStart = false;
+  }
+
+  /** Turns the pending pen nodes into one shape. `close` joins the last anchor to the first. */
+  function finishPen(close: boolean) {
+    const nodes = penNodes;
+    const handles = penHandles;
+    resetPen();
+    if (nodes.length < 2) {
+      draw();
+      return;
+    }
+    const path: Shape = {
+      id: seq++,
+      type: "path",
+      x: 0,
+      y: 0,
+      x2: 1,
+      y2: 1,
+      color: stroke,
+      bg: close ? fill : "transparent",
+      sw: strokeWidth,
+      points: nodes,
+      handles,
+      closed: close,
+    };
+    const area = box(path);
+    path.x = area.x;
+    path.y = area.y;
+    path.x2 = area.x + area.w;
+    path.y2 = area.y + area.h;
+    snapshot();
+    shapes = [...shapes, path];
+    selection = new Set([path.id]);
+    scheduleSave();
+    draw();
+  }
+
+  // --------------------------------------------------------------- merge shapes
+
+  function shiftShape(shape: Shape, dx: number, dy: number): Shape {
+    const shifted: Shape = { ...shape, x: shape.x + dx, y: shape.y + dy, x2: shape.x2 + dx, y2: shape.y2 + dy };
+    if (shape.points) shifted.points = shape.points.map((p) => ({ x: p.x + dx, y: p.y + dy }));
+    if (shape.children) shifted.children = shape.children.map((child) => shiftShape(child, dx, dy));
+    return shifted;
+  }
+
+  function mergeSelection() {
+    const chosen = shapes.filter((shape) => selection.has(shape.id) && shape.type !== "mindedge");
+    if (chosen.length < 2) return;
+    let x1 = Infinity;
+    let y1 = Infinity;
+    let x2 = -Infinity;
+    let y2 = -Infinity;
+    for (const shape of chosen) {
+      const area = box(shape);
+      x1 = Math.min(x1, area.x);
+      y1 = Math.min(y1, area.y);
+      x2 = Math.max(x2, area.x + area.w);
+      y2 = Math.max(y2, area.y + shapeHeight(shape));
+    }
+    snapshot();
+    const children = chosen.map((shape) => shiftShape(shape, -x1, -y1));
+    const merged: Shape = {
+      id: seq++,
+      type: "merged",
+      x: x1,
+      y: y1,
+      x2,
+      y2,
+      color: chosen[0].color,
+      bg: "transparent",
+      sw: chosen[0].sw,
+      children,
+    };
+    const ids = new Set(chosen.map((shape) => shape.id));
+    shapes = [
+      ...shapes.filter(
+        (shape) =>
+          !ids.has(shape.id) &&
+          !(shape.type === "mindedge" && (ids.has(shape.from ?? -1) || ids.has(shape.to ?? -1))),
+      ),
+      merged,
+    ];
+    selection = new Set([merged.id]);
+    scheduleSave();
+    draw();
+    store.toast("تم دمج الأشكال في شكل واحد");
   }
 
   function addMindChild() {
@@ -1127,6 +1378,91 @@
     return value.replace(/[&<>"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[char] ?? char);
   }
 
+  function pathD(
+    X: (value: number) => number,
+    Y: (value: number) => number,
+    points: Point[],
+    handles: Point[] | undefined,
+    closed: boolean,
+  ): string {
+    const total = points.length;
+    let d = `M ${X(points[0].x)} ${Y(points[0].y)}`;
+    const segments = closed ? total : total - 1;
+    for (let index = 0; index < segments; index += 1) {
+      const a = points[index];
+      const b = points[(index + 1) % total];
+      const ha = handles?.[index];
+      const hb = handles?.[(index + 1) % total];
+      const haOn = !!ha && (ha.x !== 0 || ha.y !== 0);
+      const hbOn = !!hb && (hb.x !== 0 || hb.y !== 0);
+      if (haOn || hbOn) {
+        const c1x = a.x + (haOn && ha ? ha.x : 0);
+        const c1y = a.y + (haOn && ha ? ha.y : 0);
+        const c2x = b.x - (hbOn && hb ? hb.x : 0);
+        const c2y = b.y - (hbOn && hb ? hb.y : 0);
+        d += ` C ${X(c1x)} ${Y(c1y)} ${X(c2x)} ${Y(c2y)} ${X(b.x)} ${Y(b.y)}`;
+      } else {
+        d += ` L ${X(b.x)} ${Y(b.y)}`;
+      }
+    }
+    return closed ? `${d} Z` : d;
+  }
+
+  function svgShape(
+    shape: Shape,
+    X: (value: number) => number,
+    Y: (value: number) => number,
+    parts: string[],
+  ) {
+    if (shape.type === "merged" && shape.children?.length) {
+      for (const child of shape.children) {
+        svgShape(child, (value) => X(shape.x + value), (value) => Y(shape.y + value), parts);
+      }
+      return;
+    }
+    const a = box(shape);
+    const style = `stroke="${xml(shape.color)}" stroke-width="${shape.sw}" fill="${
+      shape.bg && shape.bg !== "transparent" ? xml(shape.bg) : "none"
+    }" stroke-linecap="round" stroke-linejoin="round"`;
+    if (shape.type === "rect" || shape.type === "sticky" || shape.type === "idea" || shape.type === "todo") {
+      parts.push(
+        `<rect x="${X(a.x)}" y="${Y(a.y)}" width="${a.w}" height="${shapeHeight(shape)}" rx="8" ${style}/>`,
+      );
+      if (shape.text) {
+        parts.push(
+          `<text x="${X(a.x + a.w / 2)}" y="${Y(a.y + a.h / 2)}" fill="${xml(shape.color)}" font-size="18" text-anchor="middle" dominant-baseline="middle">${xml(shape.text)}</text>`,
+        );
+      }
+    } else if (shape.type === "ellipse" || shape.type === "mind") {
+      parts.push(
+        `<ellipse cx="${X(a.x + a.w / 2)}" cy="${Y(a.y + a.h / 2)}" rx="${a.w / 2}" ry="${shapeHeight(shape) / 2}" ${style}/>`,
+      );
+      if (shape.text) {
+        parts.push(
+          `<text x="${X(a.x + a.w / 2)}" y="${Y(a.y + a.h / 2)}" fill="${xml(shape.color)}" font-size="18" text-anchor="middle" dominant-baseline="middle">${xml(shape.text)}</text>`,
+        );
+      }
+    } else if (shape.type === "diamond") {
+      const cx = a.x + a.w / 2;
+      const cy = a.y + a.h / 2;
+      parts.push(
+        `<polygon points="${X(cx)},${Y(a.y)} ${X(a.x + a.w)},${Y(cy)} ${X(cx)},${Y(a.y + a.h)} ${X(a.x)},${Y(cy)}" ${style}/>`,
+      );
+    } else if (shape.type === "line" || shape.type === "arrow") {
+      parts.push(`<line x1="${X(shape.x)}" y1="${Y(shape.y)}" x2="${X(shape.x2)}" y2="${Y(shape.y2)}" ${style}/>`);
+    } else if (shape.type === "draw" && shape.points?.length) {
+      parts.push(
+        `<path d="M ${shape.points.map((p) => `${X(p.x)} ${Y(p.y)}`).join(" L ")}" fill="none" ${style}/>`,
+      );
+    } else if (shape.type === "path" && shape.points?.length) {
+      parts.push(`<path d="${pathD(X, Y, shape.points, shape.handles, !!shape.closed)}" ${style}/>`);
+    } else if (shape.type === "text") {
+      parts.push(
+        `<text x="${X(shape.x)}" y="${Y(shape.y + 10)}" fill="${xml(shape.color)}" font-size="20">${xml(shape.text ?? "")}</text>`,
+      );
+    }
+  }
+
   function exportSvg() {
     const area = contentBox() ?? { x: 0, y: 0, w: 900, h: 600 };
     const width = Math.round(area.w);
@@ -1137,47 +1473,7 @@
     ];
     const X = (value: number) => Math.round((value - area.x) * 100) / 100;
     const Y = (value: number) => Math.round((value - area.y) * 100) / 100;
-    for (const shape of shapes) {
-      const a = box(shape);
-      const style = `stroke="${xml(shape.color)}" stroke-width="${shape.sw}" fill="${
-        shape.bg && shape.bg !== "transparent" ? xml(shape.bg) : "none"
-      }" stroke-linecap="round" stroke-linejoin="round"`;
-      if (shape.type === "rect" || shape.type === "sticky" || shape.type === "idea" || shape.type === "todo") {
-        parts.push(
-          `<rect x="${X(a.x)}" y="${Y(a.y)}" width="${a.w}" height="${shapeHeight(shape)}" rx="8" ${style}/>`,
-        );
-        if (shape.text) {
-          parts.push(
-            `<text x="${X(a.x + a.w / 2)}" y="${Y(a.y + a.h / 2)}" fill="${xml(shape.color)}" font-size="18" text-anchor="middle" dominant-baseline="middle">${xml(shape.text)}</text>`,
-          );
-        }
-      } else if (shape.type === "ellipse" || shape.type === "mind") {
-        parts.push(
-          `<ellipse cx="${X(a.x + a.w / 2)}" cy="${Y(a.y + a.h / 2)}" rx="${a.w / 2}" ry="${shapeHeight(shape) / 2}" ${style}/>`,
-        );
-        if (shape.text) {
-          parts.push(
-            `<text x="${X(a.x + a.w / 2)}" y="${Y(a.y + a.h / 2)}" fill="${xml(shape.color)}" font-size="18" text-anchor="middle" dominant-baseline="middle">${xml(shape.text)}</text>`,
-          );
-        }
-      } else if (shape.type === "diamond") {
-        const cx = a.x + a.w / 2;
-        const cy = a.y + a.h / 2;
-        parts.push(
-          `<polygon points="${X(cx)},${Y(a.y)} ${X(a.x + a.w)},${Y(cy)} ${X(cx)},${Y(a.y + a.h)} ${X(a.x)},${Y(cy)}" ${style}/>`,
-        );
-      } else if (shape.type === "line" || shape.type === "arrow") {
-        parts.push(`<line x1="${X(shape.x)}" y1="${Y(shape.y)}" x2="${X(shape.x2)}" y2="${Y(shape.y2)}" ${style}/>`);
-      } else if (shape.type === "draw" && shape.points?.length) {
-        parts.push(
-          `<path d="M ${shape.points.map((p) => `${X(p.x)} ${Y(p.y)}`).join(" L ")}" fill="none" ${style}/>`,
-        );
-      } else if (shape.type === "text") {
-        parts.push(
-          `<text x="${X(shape.x)}" y="${Y(shape.y + 10)}" fill="${xml(shape.color)}" font-size="20">${xml(shape.text ?? "")}</text>`,
-        );
-      }
-    }
+    for (const shape of shapes) svgShape(shape, X, Y, parts);
     parts.push("</svg>");
     const blob = new Blob([parts.join("")], { type: "image/svg+xml" });
     const link = document.createElement("a");
@@ -1261,6 +1557,27 @@
       duplicateSelection();
       return;
     }
+    if (tool === "pen" && penNodes.length > 0) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        resetPen();
+        draw();
+        return;
+      }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        finishPen(false);
+        return;
+      }
+      if (event.key === "Backspace") {
+        event.preventDefault();
+        penNodes = penNodes.slice(0, -1);
+        penHandles = penHandles.slice(0, -1);
+        penSnapStart = false;
+        draw();
+        return;
+      }
+    }
     if (event.key === "Delete" || event.key === "Backspace") {
       event.preventDefault();
       deleteSelection();
@@ -1277,6 +1594,7 @@
       a: "arrow",
       l: "line",
       p: "draw",
+      b: "pen",
       t: "text",
       n: "sticky",
       u: "todo",
@@ -1329,6 +1647,9 @@
       </button>
       <button class="tool" title="تكرار (Ctrl+D)" on:click={duplicateSelection} disabled={selection.size === 0}>
         ⧉
+      </button>
+      <button class="tool wide" title="دمج الأشكال المحددة في شكل واحد" on:click={mergeSelection} disabled={!canMerge}>
+        ⊕ دمج
       </button>
       <button class="tool" title="حذف (Delete)" on:click={deleteSelection} disabled={selection.size === 0}>
         🗑
@@ -1430,7 +1751,11 @@
     {/if}
 
     <div class="hint">
-      عجلة الفأرة = تكبير · مسافة + سحب = تحريك · دبل كليك على أي عنصر = تحرير النص
+      {#if tool === "pen"}
+        قلم البين: نقرة = نقطة مستقيمة · اسحب = منحنى · اضغط أول نقطة = إغلاق الشكل · Enter = إنهاء · Esc = إلغاء
+      {:else}
+        عجلة الفأرة = تكبير · مسافة + سحب = تحريك · دبل كليك على أي عنصر = تحرير النص
+      {/if}
     </div>
   </div>
 </section>
