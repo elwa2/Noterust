@@ -1216,6 +1216,22 @@ function handle(command: string, args: Args): unknown {
       return null;
     }
 
+    // PDF tool -------------------------------------------------------------
+    case "pick_pdf_files":
+    case "pick_image_files":
+    case "pick_output_folder":
+    case "pdf_render_pdf":
+    case "pdf_read_page":
+    case "pdf_new_store":
+    case "pdf_store_page":
+    case "pdf_write_chunk":
+    case "pdf_save":
+    case "pdf_save_file":
+    case "pdf_save_zip_all":
+    case "pdf_open_folder":
+    case "pdf_cleanup":
+      throw new Error("تحويل PDF متاح في تطبيق سطح المكتب فقط");
+
     default:
       throw new Error(`أمر غير مدعوم في المعاينة: ${command}`);
   }

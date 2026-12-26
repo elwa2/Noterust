@@ -9,6 +9,7 @@
 mod commands;
 mod db_worker;
 mod paths;
+mod pdf;
 #[cfg(windows)]
 mod registry;
 mod watcher;
@@ -454,6 +455,17 @@ fn main() {
             commands::restore_attachment,
             commands::refresh_daily_backup,
             commands::ui_ready,
+            pdf::pick_pdf_files,
+            pdf::pick_image_files,
+            pdf::pick_output_folder,
+            pdf::pdf_write_chunk,
+            pdf::pdf_save_file,
+            pdf::pdf_render_pdf,
+            pdf::pdf_read_page,
+            pdf::pdf_save,
+            pdf::pdf_save_zip_all,
+            pdf::pdf_open_folder,
+            pdf::pdf_cleanup,
         ])
         .build(tauri::generate_context!());
 

@@ -57,6 +57,8 @@ export const ICONS: Record<string, string> = {
   sparkle: '<path d="M10 2.9l1.6 4.3 4.5 1.6-4.5 1.6L10 14.8l-1.6-4.4-4.5-1.6 4.5-1.6z"/>',
   data:
     '<ellipse cx="10" cy="5.3" rx="6" ry="2.4"/><path d="M4 5.3v9.4c0 1.3 2.7 2.4 6 2.4s6-1.1 6-2.4V5.3M4 10c0 1.3 2.7 2.4 6 2.4s6-1.1 6-2.4"/>',
+  image:
+    '<rect x="2.9" y="4.1" width="14.2" height="11.8" rx="2.2"/><circle cx="7.2" cy="8.2" r="1.3"/><path d="M3.6 13.6l3.8-3.6 3 2.8 2.2-2 3.4 3.1"/>',
   code: '<path d="M7.4 6.6L3.6 10l3.8 3.4M12.6 6.6L16.4 10l-3.8 3.4M11.3 4.3l-2.6 11.4"/>',
   terminal:
     '<rect x="2.9" y="4.2" width="14.2" height="11.6" rx="2.4"/><path d="M6.4 8.1l2.3 2-2.3 2M11 12.5h3"/>',

@@ -227,6 +227,22 @@ pub fn write_zip(conn: &Connection, path: &Path) -> Result<usize> {
     Ok(written)
 }
 
+/// Writes arbitrary files into a ZIP archive. Used by the PDF → images tool
+/// so it does not need its own ZIP dependency.
+pub fn write_zip_entries(path: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
+    crate::Db::ensure_parent_dir(path)?;
+    let file = File::create(path)?;
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, data) in entries {
+        zip.start_file(name.as_str(), options)?;
+        zip.write_all(data)?;
+    }
+    zip.finish()?;
+    Ok(())
+}
+
 /// Imports a bundle, creating new rows (existing notes are never overwritten).
 pub fn import_json(conn: &mut Connection, json: &str) -> Result<ImportStats> {
     let bundle: ExportBundle = serde_json::from_str(json)?;
@@ -523,5 +539,26 @@ mod tests {
     fn invalid_json_is_rejected() {
         let mut db = Db::open_in_memory().expect("db");
         assert!(import_json(db.conn_mut(), "{ not json").is_err());
+    }
+
+    #[test]
+    fn zip_entries_round_trip() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("pages.zip");
+        let entries = vec![
+            ("كتاب/001.jpg".to_string(), b"one".to_vec()),
+            ("كتاب (2)/001.jpg".to_string(), b"two".to_vec()),
+        ];
+        write_zip_entries(&path, &entries).expect("zip");
+        let mut archive = zip::ZipArchive::new(File::open(&path).expect("open")).expect("archive");
+        assert_eq!(archive.len(), 2);
+        {
+            let mut first = archive.by_name("كتاب/001.jpg").expect("entry");
+            let mut text = String::new();
+            first.read_to_string(&mut text).expect("read");
+            assert_eq!(text, "one");
+        }
+        assert!(archive.by_name("كتاب (2)/001.jpg").is_ok());
     }
 }

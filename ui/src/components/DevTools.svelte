@@ -21,12 +21,14 @@
     type SvgResult,
   } from "../lib/devtools";
   import Icon from "./Icon.svelte";
+  import PdfTool from "./PdfTool.svelte";
 
-  type Tab = "svg" | "jsenc" | "jsmin" | "css";
+  type Tab = "svg" | "jsenc" | "jsmin" | "css" | "pdf";
 
   const TAB_KEY = "noterust.devtools.tool";
 
   const TOOLS: { id: Tab; label: string; hint: string; icon: string }[] = [
+    { id: "pdf", label: "أدوات PDF", hint: "PDF ↔ صور · دمج وضغط", icon: "image" },
     { id: "svg", label: "تشفير SVG", hint: "شعار → CSS / URL", icon: "sparkle" },
     { id: "jsenc", label: "تعمية JS", hint: "تعمية وفك atob", icon: "lock" },
     { id: "jsmin", label: "ضاغط JS", hint: "تقليل حجم الكود", icon: "code" },
@@ -333,6 +335,8 @@
             {/if}
             <button class="btn small ghost" on:click={() => (jsEncInput = jsEncOutput = "")}>مسح</button>
           </div>
+        {:else if tab === "pdf"}
+          <PdfTool />
         {:else}
           <section class="dt-settings">
             <div class="dt-modes">

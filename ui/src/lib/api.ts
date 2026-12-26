@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { base64ToBytes } from "./pdfTool";
 import type {
   BackupEntry,
   Category,
@@ -43,6 +44,11 @@ export interface SnippetDraft {
   language: string;
   content: string;
   tags: string;
+}
+
+export interface PdfZipItemPayload {
+  stem: string;
+  dir: string;
 }
 
 export interface TransactionDraft {
@@ -219,4 +225,33 @@ export const api = {
   deleteAttachment: (name: string) => call<void>("delete_attachment", { name }),
   restoreAttachment: (name: string) => call<void>("restore_attachment", { name }),
   refreshDailyBackup: () => call<void>("refresh_daily_backup"),
+
+  pickPdfFiles: () => call<string[]>("pick_pdf_files"),
+  pickImageFiles: () => call<string[]>("pick_image_files"),
+  pickOutputFolder: () => call<string | null>("pick_output_folder"),
+  pdfWriteChunk: (dir: string, name: string, data: string, append: boolean) =>
+    call<void>("pdf_write_chunk", { dir, name, data, append }),
+  pdfSaveFile: (outDir: string, stem: string, storeDir: string, fileName: string) =>
+    call<string>("pdf_save_file", { outDir, stem, storeDir, fileName }),
+  pdfRender: (path: string, dpi: number) =>
+    call<string[]>("pdf_render_pdf", { path, dpi }),
+  pdfReadPage: async (path: string): Promise<Uint8Array> => {
+    try {
+      const raw = await invoke<ArrayBuffer | number[] | string>("pdf_read_page", { path });
+      if (typeof raw === "string") return base64ToBytes(raw);
+      if (Array.isArray(raw)) return new Uint8Array(raw);
+      return new Uint8Array(raw);
+    } catch (error) {
+      throw new Error(typeof error === "string" ? error : String(error));
+    }
+  },
+  pdfNewStore: () => call<string>("pdf_new_store"),
+  pdfStorePage: (dir: string, name: string, data: string) =>
+    call<void>("pdf_store_page", { dir, name, data }),
+  pdfSave: (outDir: string, mode: "folder" | "zip" | "flat", stem: string, storeDir: string) =>
+    call<string>("pdf_save", { outDir, mode, stem, storeDir }),
+  pdfSaveZipAll: (outDir: string, items: PdfZipItemPayload[]) =>
+    call<string>("pdf_save_zip_all", { outDir, items }),
+  pdfOpenFolder: (path: string) => call<void>("pdf_open_folder", { path }),
+  pdfCleanup: (paths: string[]) => call<void>("pdf_cleanup", { paths }).catch(() => {}),
 };

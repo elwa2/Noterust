@@ -56,6 +56,14 @@
     children?: Shape[];
   }
 
+  /** Where a Shift-straight segment ends, plus the guides to show for it. */
+  interface PenSnap {
+    point: Point;
+    guideX: number | null;
+    guideY: number | null;
+    angle: number | null;
+  }
+
   interface EditorState {
     left: number;
     top: number;
@@ -76,7 +84,7 @@
     ["arrow", "→", "سهم (A)"],
     ["line", "─", "خط (L)"],
     ["draw", "✎", "رسم حر (P)"],
-    ["pen", "✒", "قلم البين (B)"],
+    ["pen", "✒", "قلم البين (B) — Shift: خط مستقيم بخطوط استرشادية"],
     ["text", "A", "نص (T)"],
     ["sticky", "▦", "ملاحظة (N)"],
     ["todo", "☑", "قائمة مهام (U)"],
@@ -111,6 +119,11 @@
   let penHover: Point | null = null;
   let penDragIndex: number | null = null;
   let penSnapStart = false;
+  /** Shift-drag straight segment: anchor it starts from, raw pointer and Shift state. */
+  let penStraight: { from: Point; raw: Point; shift: boolean } | null = null;
+  /** Cached alignment axes (x/y) of existing points and shape edges. */
+  let penGuides: { xs: number[]; ys: number[] } | null = null;
+  let shiftHeld = false;
   let spaceHeld = false;
   let seq = 1;
   let undoStack: string[] = [];
@@ -390,8 +403,24 @@
 
     if (tool === "pen" && penNodes.length > 0) {
       ctx.save();
-      const previewNodes = penHover && penDragIndex === null ? [...penNodes, penHover] : penNodes;
-      const previewHandles = [...penHandles, { x: 0, y: 0 }];
+      let previewPoint: Point | null = penHover;
+      let penSnap: PenSnap | null = null;
+      if (penStraight) {
+        penSnap = resolveStraight(penStraight.from, penStraight.raw, penStraight.shift);
+        previewPoint = penSnap.point;
+      } else if (penHover && penDragIndex === null && shiftHeld) {
+        const from = penNodes[penNodes.length - 1];
+        penSnap = resolveStraight(from, penHover, true);
+        previewPoint = penSnap.point;
+      }
+      const previewNodes = previewPoint && penDragIndex === null ? [...penNodes, previewPoint] : penNodes;
+      let previewHandles = [...penHandles, { x: 0, y: 0 }];
+      if (penSnap) {
+        // The Shift segment is straight: ignore any outgoing handle on its start anchor.
+        previewHandles = previewHandles.map((handle, index) =>
+          index === previewNodes.length - 2 ? { x: 0, y: 0 } : handle,
+        );
+      }
       ctx.strokeStyle = stroke;
       ctx.lineWidth = strokeWidth;
       ctx.globalAlpha = 0.75;
@@ -424,6 +453,14 @@
         ctx.strokeStyle = "#7bed9f";
         ctx.lineWidth = 1.6 / camera.z;
         ctx.stroke();
+      }
+      if (penSnap && (penSnap.guideX !== null || penSnap.guideY !== null || penSnap.angle !== null)) {
+        drawPenGuides(ctx, penSnap, {
+          left: -camera.x / camera.z,
+          top: -camera.y / camera.z,
+          right: (width - camera.x) / camera.z,
+          bottom: (height - camera.y) / camera.z,
+        });
       }
       ctx.restore();
     }
@@ -766,10 +803,34 @@
         finishPen(true);
         return;
       }
+      if (event.shiftKey) {
+        // Shift turns the next segment into a straight line: it starts at the
+        // last anchor (or this click for a new path) and ends where Shift-drag
+        // is released, snapped to guides and 45° directions.
+        if (penNodes.length === 0) {
+          penNodes = [point];
+          penHandles = [{ x: 0, y: 0 }];
+        }
+        // An outgoing handle on the start anchor would bend the new segment,
+        // so it is cleared to keep the Shift segment perfectly straight.
+        const last = penNodes.length - 1;
+        const lastHandle = penHandles[last];
+        if (lastHandle && (lastHandle.x !== 0 || lastHandle.y !== 0)) {
+          penHandles = penHandles.map((handle, index) => (index === last ? { x: 0, y: 0 } : handle));
+        }
+        penDragIndex = null;
+        penSnapStart = false;
+        penHover = null;
+        penGuides = null;
+        penStraight = { from: penNodes[penNodes.length - 1], raw: point, shift: true };
+        draw();
+        return;
+      }
       penNodes = [...penNodes, point];
       penHandles = [...penHandles, { x: 0, y: 0 }];
       penDragIndex = penNodes.length - 1;
       penSnapStart = false;
+      penGuides = null;
       draw();
       return;
     }
@@ -904,6 +965,11 @@
       return;
     }
     if (tool === "pen") {
+      if (penStraight) {
+        penStraight = { ...penStraight, raw: point, shift: event.shiftKey };
+        draw();
+        return;
+      }
       if (penDragIndex !== null && penNodes.length > 0) {
         const node = penNodes[penNodes.length - 1];
         const dx = point.x - node.x;
@@ -930,6 +996,21 @@
   }
 
   function onPointerUp() {
+    if (penStraight) {
+      const state = penStraight;
+      const result = resolveStraight(state.from, state.raw, state.shift);
+      penStraight = null;
+      penGuides = null;
+      penDragIndex = null;
+      penHover = null;
+      penSnapStart = false;
+      if (distance(result.point, state.from) >= 2 / camera.z) {
+        penNodes = [...penNodes, result.point];
+        penHandles = [...penHandles, { x: 0, y: 0 }];
+      }
+      draw();
+      return;
+    }
     if (penDragIndex !== null) {
       penDragIndex = null;
       penSnapStart = false;
@@ -1110,6 +1191,139 @@
     penHover = null;
     penDragIndex = null;
     penSnapStart = false;
+    penStraight = null;
+    penGuides = null;
+  }
+
+  /** Every x/y worth aligning to: anchors, corners, centres and edges of the board. */
+  function collectPenGuides(): { xs: number[]; ys: number[] } {
+    const xs: number[] = [];
+    const ys: number[] = [];
+    const addPoint = (point: Point) => {
+      xs.push(point.x);
+      ys.push(point.y);
+    };
+    const addBox = (x: number, y: number, w: number, h: number) => {
+      xs.push(x, x + w / 2, x + w);
+      ys.push(y, y + h / 2, y + h);
+    };
+    for (const node of penNodes) addPoint(node);
+    for (const shape of shapes) {
+      if (shape.type === "mindedge" || shape.type === "line" || shape.type === "arrow") {
+        addPoint({ x: shape.x, y: shape.y });
+        addPoint({ x: shape.x2, y: shape.y2 });
+        continue;
+      }
+      if ((shape.type === "path" || shape.type === "draw") && shape.points?.length) {
+        for (const point of shape.points) addPoint(point);
+      }
+      const area = box(shape);
+      addBox(area.x, area.y, area.w, shapeHeight(shape));
+    }
+    return { xs, ys };
+  }
+
+  /**
+   * End point of a Shift straight segment. It snaps to the nearest guide axis
+   * (same column/row as an existing point or edge) or to the nearest 45°
+   * direction, whichever needs the smaller correction. Without Shift the raw
+   * pointer is used, so the segment is still straight but free.
+   */
+  function resolveStraight(from: Point, raw: Point, shift: boolean): PenSnap {
+    if (!shift) return { point: raw, guideX: null, guideY: null, angle: null };
+    if (!penGuides) penGuides = collectPenGuides();
+    const tolerance = 8 / camera.z;
+    let guideX: number | null = null;
+    let guideY: number | null = null;
+    let best = tolerance;
+    for (const x of penGuides.xs) {
+      const diff = Math.abs(x - raw.x);
+      if (diff < best) {
+        best = diff;
+        guideX = x;
+      }
+    }
+    best = tolerance;
+    for (const y of penGuides.ys) {
+      const diff = Math.abs(y - raw.y);
+      if (diff < best) {
+        best = diff;
+        guideY = y;
+      }
+    }
+
+    type Candidate = PenSnap & { cost: number };
+    const candidates: Candidate[] = [];
+    if (guideX !== null || guideY !== null) {
+      const point = { x: guideX ?? raw.x, y: guideY ?? raw.y };
+      candidates.push({
+        point,
+        cost: distance(point, raw),
+        guideX,
+        guideY,
+        angle: null,
+      });
+    }
+    const dx = raw.x - from.x;
+    const dy = raw.y - from.y;
+    if (Math.hypot(dx, dy) > 1e-6) {
+      const step = Math.PI / 4;
+      const angle = Math.atan2(dy, dx);
+      const snapped = Math.round(angle / step) * step;
+      const delta = Math.atan2(Math.sin(angle - snapped), Math.cos(angle - snapped));
+      if (Math.abs(delta) <= (8 * Math.PI) / 180) {
+        const ux = Math.cos(snapped);
+        const uy = Math.sin(snapped);
+        const along = dx * ux + dy * uy;
+        const point = { x: from.x + ux * along, y: from.y + uy * along };
+        candidates.push({
+          point,
+          cost: distance(point, raw),
+          guideX: null,
+          guideY: null,
+          angle: snapped,
+        });
+      }
+    }
+    if (candidates.length === 0) return { point: raw, guideX: null, guideY: null, angle: null };
+    candidates.sort((a, b) => a.cost - b.cost);
+    const chosen = candidates[0];
+    return {
+      point: chosen.point,
+      guideX: chosen.guideX,
+      guideY: chosen.guideY,
+      angle: chosen.angle,
+    };
+  }
+
+  /** Dashed guide lines across the visible board for the snapped axes/angle. */
+  function drawPenGuides(
+    ctx: CanvasRenderingContext2D,
+    snap: PenSnap,
+    view: { left: number; top: number; right: number; bottom: number },
+  ) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(143,138,255,0.9)";
+    ctx.lineWidth = 1.2 / camera.z;
+    ctx.setLineDash([5 / camera.z, 4 / camera.z]);
+    ctx.beginPath();
+    if (snap.guideX !== null) {
+      ctx.moveTo(snap.guideX, view.top);
+      ctx.lineTo(snap.guideX, view.bottom);
+    }
+    if (snap.guideY !== null) {
+      ctx.moveTo(view.left, snap.guideY);
+      ctx.lineTo(view.right, snap.guideY);
+    }
+    if (snap.angle !== null) {
+      const ux = Math.cos(snap.angle);
+      const uy = Math.sin(snap.angle);
+      const span = Math.hypot(view.right - view.left, view.bottom - view.top) * 2;
+      ctx.moveTo(snap.point.x - ux * span, snap.point.y - uy * span);
+      ctx.lineTo(snap.point.x + ux * span, snap.point.y + uy * span);
+    }
+    ctx.stroke();
+    ctx.restore();
   }
 
   /** Turns the pending pen nodes into one shape. `close` joins the last anchor to the first. */
@@ -1526,6 +1740,14 @@
 
   function onKeydown(event: KeyboardEvent) {
     if (get(store.view) !== "board") return;
+    if (event.key === "Shift") {
+      // Tracked before the input guard so the straight-line preview updates
+      // even when the pointer is resting over the canvas.
+      shiftHeld = true;
+      if (penStraight) penStraight = { ...penStraight, shift: true };
+      if (tool === "pen") draw();
+      return;
+    }
     const target = event.target as HTMLElement | null;
     if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
     const key = shortcutKey(event);
@@ -1571,9 +1793,12 @@
       }
       if (event.key === "Backspace") {
         event.preventDefault();
+        penStraight = null;
+        penHover = null;
         penNodes = penNodes.slice(0, -1);
         penHandles = penHandles.slice(0, -1);
         penSnapStart = false;
+        penGuides = null;
         draw();
         return;
       }
@@ -1610,6 +1835,11 @@
 
   function onKeyup(event: KeyboardEvent) {
     if (event.key === " ") spaceHeld = false;
+    if (event.key === "Shift") {
+      shiftHeld = false;
+      if (penStraight) penStraight = { ...penStraight, shift: false };
+      if (tool === "pen") draw();
+    }
   }
 
   function closeMenus() {
@@ -1752,7 +1982,7 @@
 
     <div class="hint">
       {#if tool === "pen"}
-        قلم البين: نقرة = نقطة مستقيمة · اسحب = منحنى · اضغط أول نقطة = إغلاق الشكل · Enter = إنهاء · Esc = إلغاء
+        قلم البين: نقرة = نقطة · اسحب = منحنى · Shift = خط مستقيم + استرشاد · أول نقطة = إغلاق · Enter = إنهاء · Esc = إلغاء
       {:else}
         عجلة الفأرة = تكبير · مسافة + سحب = تحريك · دبل كليك على أي عنصر = تحرير النص
       {/if}
@@ -1948,6 +2178,10 @@
     position: absolute;
     bottom: 10px;
     inset-inline-start: 14px;
+    max-width: calc(100% - 28px);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: 0.7em;
     color: var(--text-faint);
     background: rgba(20, 20, 28, 0.75);
