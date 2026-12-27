@@ -462,6 +462,8 @@ fn main() {
             pdf::pdf_save_file,
             pdf::pdf_render_pdf,
             pdf::pdf_read_page,
+            pdf::pdf_new_store,
+            pdf::pdf_store_page,
             pdf::pdf_save,
             pdf::pdf_save_zip_all,
             pdf::pdf_open_folder,

@@ -218,7 +218,8 @@ fn map_render_error(stderr: &str) -> String {
 #[cfg(windows)]
 fn render_pdf_blocking(app: &AppHandle, path: &str, dpi: u32) -> Result<Vec<String>, String> {
     use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800;
+    // CREATE_NO_WINDOW: keeps PowerShell from opening a black console window.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let root = temp_root();
     std::fs::create_dir_all(&root).map_err(|err| format!("تعذر تجهيز مجلد مؤقت: {err}"))?;
