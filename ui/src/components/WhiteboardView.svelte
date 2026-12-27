@@ -36,7 +36,7 @@
 
   interface Shape {
     id: number;
-    type: Tool | "mindedge" | "path" | "merged";
+    type: Tool | "mindedge" | "path" | "merged" | "image";
     x: number;
     y: number;
     x2: number;
@@ -54,6 +54,8 @@
     closed?: boolean;
     /** Children of a merged shape, stored relative to the shape origin. */
     children?: Shape[];
+    /** Image data URL for `image` shapes. */
+    img?: string;
   }
 
   /** Where a Shift-straight segment ends, plus the guides to show for it. */
@@ -130,6 +132,9 @@
   let redoStack: string[] = [];
   let version = 0;
   let fileInput: HTMLInputElement | null = null;
+  let imageInput: HTMLInputElement | null = null;
+  /** Decoded images keyed by data URL, so a repaint never decodes twice. */
+  const imageCache = new Map<string, HTMLImageElement>();
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   /** Disk autosave state, shown in the toolbar. */
   let saving = false;
@@ -172,10 +177,16 @@
     window.addEventListener("resize", resize);
     window.addEventListener("keydown", onKeydown);
     window.addEventListener("keyup", onKeyup);
+    window.addEventListener("paste", onPaste);
+    window.addEventListener("noterust:board-image", onBoardImage);
+    window.addEventListener("noterust:board-image-file", onBoardImageFile);
     return () => {
       window.removeEventListener("resize", resize);
       window.removeEventListener("keydown", onKeydown);
       window.removeEventListener("keyup", onKeyup);
+      window.removeEventListener("paste", onPaste);
+      window.removeEventListener("noterust:board-image", onBoardImage);
+      window.removeEventListener("noterust:board-image-file", onBoardImageFile);
     };
   });
 
@@ -240,6 +251,7 @@
       .sort((a, b) => boardTime(b) - boardTime(a));
     for (const raw of candidates) {
       if (applyBoard(raw)) {
+        ensureImages();
         savedAt = Date.now();
         return true;
       }
@@ -276,6 +288,163 @@
     saveTimer = setTimeout(persist, 400);
   }
 
+  // ------------------------------------------------------------------- images
+
+  function loadImage(src: string): HTMLImageElement | null {
+    if (!src) return null;
+    let image = imageCache.get(src);
+    if (!image) {
+      image = new Image();
+      image.onload = () => draw();
+      image.onerror = () => draw();
+      image.src = src;
+      imageCache.set(src, image);
+    }
+    return image;
+  }
+
+  /** Preloads every picture on the board so exports and repaints show them. */
+  function ensureImages() {
+    for (const shape of shapes) {
+      if (shape.type === "image" && shape.img) loadImage(shape.img);
+    }
+  }
+
+  function fileToDataUrl(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error ?? new Error("read failed"));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  /**
+   * Decodes a picture and shrinks very large ones to 1600px on the long side,
+   * so the board JSON (and its autosave) stays a sane size.
+   */
+  async function normalizeImage(dataUrl: string): Promise<{ src: string; w: number; h: number }> {
+    const image = new Image();
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error("bad image"));
+      image.src = dataUrl;
+    });
+    const w = image.naturalWidth || 1;
+    const h = image.naturalHeight || 1;
+    const limit = 1600;
+    const scale = Math.min(1, limit / Math.max(w, h));
+    if (scale === 1) return { src: dataUrl, w, h };
+    const shrink = document.createElement("canvas");
+    shrink.width = Math.max(1, Math.round(w * scale));
+    shrink.height = Math.max(1, Math.round(h * scale));
+    const ctx = shrink.getContext("2d");
+    if (!ctx) return { src: dataUrl, w, h };
+    ctx.drawImage(image, 0, 0, shrink.width, shrink.height);
+    const webp = shrink.toDataURL("image/webp", 0.9);
+    return {
+      src: webp.startsWith("data:image/webp") ? webp : shrink.toDataURL("image/png"),
+      w: shrink.width,
+      h: shrink.height,
+    };
+  }
+
+  /** Drops a picture at the middle of the visible board as a selectable shape. */
+  async function addImageSource(dataUrl: string): Promise<void> {
+    try {
+      const { src, w, h } = await normalizeImage(dataUrl);
+      const rect = canvas?.getBoundingClientRect();
+      const center = toWorld(
+        (rect?.left ?? 0) + (rect?.width ?? 0) / 2,
+        (rect?.top ?? 0) + (rect?.height ?? 0) / 2,
+      );
+      const fit = Math.min(480 / w, 360 / h, 1);
+      const iw = Math.max(24, Math.round(w * fit));
+      const ih = Math.max(24, Math.round(h * fit));
+      const x = Math.round(center.x - iw / 2);
+      const y = Math.round(center.y - ih / 2);
+      loadImage(src);
+      snapshot();
+      const node: Shape = {
+        id: seq++,
+        type: "image",
+        x,
+        y,
+        x2: x + iw,
+        y2: y + ih,
+        color: stroke,
+        bg: "transparent",
+        sw: 0,
+        img: src,
+      };
+      shapes = [...shapes, node];
+      tool = "select";
+      selection = new Set([node.id]);
+      scheduleSave();
+      draw();
+      store.toast("تمت إضافة الصورة — اسحبها من المنتصف لتحريكها");
+    } catch {
+      store.toast("تعذر قراءة الصورة", "error");
+    }
+  }
+
+  async function pickImage(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    try {
+      await addImageSource(await fileToDataUrl(file));
+    } catch {
+      store.toast("تعذر قراءة الصورة", "error");
+    }
+  }
+
+  function clipboardImageFile(event: ClipboardEvent): File | null {
+    const items = event.clipboardData?.items;
+    if (!items) return null;
+    for (const item of Array.from(items)) {
+      if (item.kind === "file" && item.type.startsWith("image/")) return item.getAsFile();
+    }
+    return null;
+  }
+
+  async function onPaste(event: ClipboardEvent) {
+    if (get(store.view) !== "board" || editor) return;
+    const target = event.target as HTMLElement | null;
+    if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+    const file = clipboardImageFile(event);
+    if (!file) return;
+    event.preventDefault();
+    try {
+      await addImageSource(await fileToDataUrl(file));
+    } catch {
+      store.toast("تعذر قراءة الصورة", "error");
+    }
+  }
+
+  /** A picture dropped from the OS: the app saved it as an attachment first. */
+  async function onBoardImage(event: Event) {
+    const name = String((event as CustomEvent).detail ?? "");
+    if (!name) return;
+    try {
+      await addImageSource(await api.readAttachment(name));
+    } catch (error) {
+      store.toast(store.errorMessage(error), "error");
+    }
+  }
+
+  /** A picture dropped in a plain browser (no Tauri native drop). */
+  async function onBoardImageFile(event: Event) {
+    const file = (event as CustomEvent).detail as File | null;
+    if (!file) return;
+    try {
+      await addImageSource(await fileToDataUrl(file));
+    } catch {
+      store.toast("تعذر قراءة الصورة", "error");
+    }
+  }
+
   function seed() {
     shapes = [
       { id: seq++, type: "text", x: 40, y: 60, x2: 40, y2: 60, color: "#ffffff", bg: "transparent", sw: 2.5, text: "سبورتك الأولى — ارسم فكرة أو خطة" },
@@ -299,6 +468,7 @@
     if (!previous) return;
     redoStack.push(JSON.stringify(shapes));
     shapes = JSON.parse(previous) as Shape[];
+    ensureImages();
     selection.clear();
     scheduleSave();
     draw();
@@ -309,6 +479,7 @@
     if (!next) return;
     undoStack.push(JSON.stringify(shapes));
     shapes = JSON.parse(next) as Shape[];
+    ensureImages();
     selection.clear();
     scheduleSave();
     draw();
@@ -615,6 +786,25 @@
     if (shape.type === "merged" && shape.children?.length) {
       ctx.translate(shape.x, shape.y);
       for (const child of shape.children) paint(ctx, child);
+      ctx.restore();
+      return;
+    }
+
+    if (shape.type === "image") {
+      const image = shape.img ? loadImage(shape.img) : null;
+      if (image && image.complete && image.naturalWidth > 0) {
+        ctx.save();
+        roundRect(ctx, area.x, area.y, area.w, area.h, 8);
+        ctx.clip();
+        ctx.drawImage(image, area.x, area.y, area.w, area.h);
+        ctx.restore();
+      } else {
+        // Still loading (or broken): show a placeholder so the box stays visible.
+        roundRect(ctx, area.x, area.y, area.w, area.h, 8);
+        ctx.fillStyle = "rgba(255,255,255,0.06)";
+        ctx.fill();
+        ctx.stroke();
+      }
       ctx.restore();
       return;
     }
@@ -1707,6 +1897,10 @@
       parts.push(
         `<text x="${X(shape.x)}" y="${Y(shape.y + 10)}" fill="${xml(shape.color)}" font-size="20">${xml(shape.text ?? "")}</text>`,
       );
+    } else if (shape.type === "image" && shape.img) {
+      parts.push(
+        `<image x="${X(a.x)}" y="${Y(a.y)}" width="${a.w}" height="${shapeHeight(shape)}" preserveAspectRatio="none" href="${xml(shape.img)}"/>`,
+      );
     }
   }
 
@@ -1759,6 +1953,7 @@
             : shape,
         );
         selection = new Set();
+        ensureImages();
         scheduleSave();
         draw();
         store.toast("تم تحميل السبورة");
@@ -1917,6 +2112,9 @@
       <button class="tool" title="حذف (Delete)" on:click={deleteSelection} disabled={selection.size === 0}>
         🗑
       </button>
+      <button class="tool wide" title="إضافة صورة — أو اسحب صورة وأفلتها هنا، أو الصقها بـ Ctrl+V" on:click={() => imageInput?.click()}>
+        🖼 صورة
+      </button>
       {#if selectedShape?.type === "mind"}
         <button class="tool wide" title="إضافة فرع للعقدة" on:click={addMindChild}>+ فرع</button>
       {/if}
@@ -1978,6 +2176,7 @@
       <button class="btn small ghost" on:click={clearBoard}>مسح</button>
     </div>
     <input class="hidden-input" type="file" accept=".json" bind:this={fileInput} on:change={importJson} />
+    <input class="hidden-input" type="file" accept="image/*" bind:this={imageInput} on:change={pickImage} />
   </div>
 
   <div class="canvas-wrap" bind:this={host}>
@@ -2017,7 +2216,7 @@
       {#if tool === "pen"}
         قلم البين: نقرة = نقطة · اسحب = منحنى · Shift = خط مستقيم + استرشاد · أول نقطة = إغلاق · Enter = إنهاء · Esc = إلغاء
       {:else}
-        عجلة الفأرة = تكبير · مسافة + سحب = تحريك · دبل كليك على أي عنصر = تحرير النص
+        عجلة الفأرة = تكبير · مسافة + سحب = تحريك · دبل كليك على أي عنصر = تحرير النص · Ctrl+V = لصق صورة
       {/if}
     </div>
   </div>

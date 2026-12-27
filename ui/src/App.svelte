@@ -812,6 +812,13 @@
     if (items) {
       for (const item of Array.from(items)) {
         if (item.kind === "file") {
+          // Plain browser only (Tauri owns OS drops): hand the file straight
+          // to the whiteboard so a dropped picture lands on the board.
+          if ($view === "board" && item.type.startsWith("image/")) {
+            const file = item.getAsFile();
+            if (file) window.dispatchEvent(new CustomEvent("noterust:board-image-file", { detail: file }));
+            return;
+          }
           // File detected but path not available via HTML5 API on Windows.
           // The Tauri handler will have already processed it.
           return;
@@ -829,6 +836,15 @@
 
   /** A dropped picture belongs inside the open note, not in a tab of its own. */
   async function attachDroppedImage(path: string): Promise<void> {
+    if ($view === "board") {
+      try {
+        const name = await api.importAttachment(path);
+        window.dispatchEvent(new CustomEvent("noterust:board-image", { detail: name }));
+      } catch (error) {
+        store.toast(store.errorMessage(error), "error");
+      }
+      return;
+    }
     if (!$activeTab || $view !== "notes") {
       store.toast("افتح ملاحظة أولاً لإضافة الصورة", "error");
       return;
