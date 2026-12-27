@@ -6,6 +6,7 @@
   import { shortcutKey } from "../lib/keys";
   import { displayDigits, NOUNS, plural } from "../lib/format";
   import BackButton from "./BackButton.svelte";
+  import Icon from "./Icon.svelte";
 
   type Tool =
     | "select"
@@ -77,22 +78,24 @@
   }
 
   const STORAGE_KEY = "noterust.board";
+  const TOOL_KEY = "noterust.board.hiddenTools";
+  /** [tool, SVG icon name, tooltip label]; the icon shows in the floating bar. */
   const TOOLS: [Tool, string, string][] = [
-    ["select", "➤", "تحديد (V)"],
-    ["hand", "✋", "تحريك (H)"],
-    ["rect", "▢", "مستطيل (R)"],
-    ["ellipse", "○", "دائرة (O)"],
-    ["diamond", "◇", "معيّن (D)"],
-    ["arrow", "→", "سهم (A)"],
-    ["line", "─", "خط (L)"],
-    ["draw", "✎", "رسم حر (P)"],
-    ["pen", "✒", "قلم البين (B) — Shift: خط مستقيم بخطوط استرشادية"],
-    ["text", "A", "نص (T)"],
-    ["sticky", "▦", "ملاحظة (N)"],
-    ["todo", "☑", "قائمة مهام (U)"],
-    ["idea", "💡", "بطاقة فكرة (F)"],
-    ["mind", "🧠", "خريطة ذهنية (M)"],
-    ["eraser", "⌫", "ممحاة (E)"],
+    ["select", "wbSelect", "تحديد (V)"],
+    ["hand", "wbHand", "تحريك (H)"],
+    ["rect", "wbRect", "مستطيل (R)"],
+    ["ellipse", "wbEllipse", "دائرة (O)"],
+    ["diamond", "wbDiamond", "معيّن (D)"],
+    ["arrow", "wbArrow", "سهم (A)"],
+    ["line", "wbLine", "خط (L)"],
+    ["draw", "wbDraw", "رسم حر (P)"],
+    ["pen", "wbPen", "قلم البين (B) — Shift: خط مستقيم بخطوط استرشادية"],
+    ["text", "wbText", "نص (T)"],
+    ["sticky", "wbSticky", "ملاحظة (N)"],
+    ["todo", "wbTodo", "قائمة مهام (U)"],
+    ["idea", "wbIdea", "بطاقة فكرة (F)"],
+    ["mind", "wbMind", "خريطة ذهنية (M)"],
+    ["eraser", "wbEraser", "ممحاة (E)"],
   ];
   const HSV = ["#ff7979", "#f6e58d", "#7bed9f", "#70a1ff", "#e056fd", "#ffffff"];
   const FILLS = ["transparent", "#2f3542", "#6c5ce7", "#00cec9", "#ff7675"];
@@ -133,6 +136,12 @@
   let version = 0;
   let fileInput: HTMLInputElement | null = null;
   let imageInput: HTMLInputElement | null = null;
+  /** Save/export dropdown in the top bar (closed by default). */
+  let menuOpen = false;
+  /** Tool customization popover on the floating bar. */
+  let paletteOpen = false;
+  /** Tools the user hid from the floating bar; saved locally. */
+  let hiddenTools: Tool[] = [];
   /** Decoded images keyed by data URL, so a repaint never decodes twice. */
   const imageCache = new Map<string, HTMLImageElement>();
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -150,8 +159,20 @@
   $: canUndo = undoStack.length > 0;
   $: canRedo = redoStack.length > 0;
   $: canMerge = shapes.filter((shape) => selection.has(shape.id) && shape.type !== "mindedge").length >= 2;
+  $: visibleTools = TOOLS.filter(([name]) => !hiddenTools.includes(name));
 
   onMount(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(TOOL_KEY) ?? "[]") as unknown;
+      if (Array.isArray(saved)) {
+        hiddenTools = saved.filter((name): name is Tool =>
+          TOOLS.some(([toolName]) => toolName === name),
+        );
+      }
+    } catch {
+      hiddenTools = [];
+    }
+    document.addEventListener("pointerdown", onDocPointerDown, true);
     void (async () => {
       const restored = await restoreBoard();
       if (!restored) {
@@ -187,6 +208,7 @@
       window.removeEventListener("paste", onPaste);
       window.removeEventListener("noterust:board-image", onBoardImage);
       window.removeEventListener("noterust:board-image-file", onBoardImageFile);
+      document.removeEventListener("pointerdown", onDocPointerDown, true);
     };
   });
 
@@ -1981,6 +2003,12 @@
     const key = shortcutKey(event);
     const ctrl = event.ctrlKey || event.metaKey;
 
+    if (event.key === "Escape" && (menuOpen || paletteOpen)) {
+      event.preventDefault();
+      closeMenus();
+      return;
+    }
+
     if (event.key === " ") {
       spaceHeld = true;
       event.preventDefault();
@@ -2071,7 +2099,43 @@
   }
 
   function closeMenus() {
-    /* reserved for popovers */
+    menuOpen = false;
+    paletteOpen = false;
+  }
+
+  /** Closes the top-bar dropdown and the tool popover on any outside press. */
+  function onDocPointerDown(event: PointerEvent) {
+    const target = event.target as HTMLElement | null;
+    if (
+      target?.closest(".tools-menu-wrap") ||
+      target?.closest(".pal-custom-wrap") ||
+      target?.closest(".pal-custom")
+    ) {
+      return;
+    }
+    closeMenus();
+  }
+
+  /** Shows or hides one tool in the floating bar; the choice is remembered. */
+  function toggleTool(name: Tool) {
+    hiddenTools = hiddenTools.includes(name)
+      ? hiddenTools.filter((item) => item !== name)
+      : [...hiddenTools, name];
+    try {
+      localStorage.setItem(TOOL_KEY, JSON.stringify(hiddenTools));
+    } catch {
+      /* storage full: the bar still works for this session */
+    }
+    if (hiddenTools.includes(tool)) setTool("select");
+  }
+
+  function resetTools() {
+    hiddenTools = [];
+    try {
+      localStorage.removeItem(TOOL_KEY);
+    } catch {
+      /* nothing to clear */
+    }
   }
 </script>
 
@@ -2087,36 +2151,28 @@
 
   <div class="tools">
     <div class="tool-group">
-      {#each TOOLS as [toolName, glyph, label] (toolName)}
-        <button class="tool" class:on={tool === toolName} title={label} on:click={() => setTool(toolName)}>
-          {glyph}
-        </button>
-      {/each}
-    </div>
-
-    <span class="divider"></span>
-
-    <div class="tool-group">
-      <button class="tool" class:on={canUndo} title="تراجع (Ctrl+Z)" on:click={undo} disabled={!canUndo}>
-        ↩
+      <button class="tool" title="تراجع (Ctrl+Z)" aria-label="تراجع" on:click={undo} disabled={!canUndo}>
+        <Icon name="wbUndo" size={18} />
       </button>
-      <button class="tool" class:on={canRedo} title="إعادة (Ctrl+Y)" on:click={redo} disabled={!canRedo}>
-        ↪
+      <button class="tool" title="إعادة (Ctrl+Y)" aria-label="إعادة" on:click={redo} disabled={!canRedo}>
+        <Icon name="wbRedo" size={18} />
       </button>
-      <button class="tool" title="تكرار (Ctrl+D)" on:click={duplicateSelection} disabled={selection.size === 0}>
-        ⧉
+      <button class="tool" title="تكرار (Ctrl+D)" aria-label="تكرار" on:click={duplicateSelection} disabled={selection.size === 0}>
+        <Icon name="copy" size={17} />
       </button>
       <button class="tool wide" title="دمج الأشكال المحددة في شكل واحد" on:click={mergeSelection} disabled={!canMerge}>
-        ⊕ دمج
+        <Icon name="wbMerge" size={16} /> دمج
       </button>
-      <button class="tool" title="حذف (Delete)" on:click={deleteSelection} disabled={selection.size === 0}>
-        🗑
+      <button class="tool" title="حذف (Delete)" aria-label="حذف" on:click={deleteSelection} disabled={selection.size === 0}>
+        <Icon name="trash" size={17} />
       </button>
-      <button class="tool wide" title="إضافة صورة — أو اسحب صورة وأفلتها هنا، أو الصقها بـ Ctrl+V" on:click={() => imageInput?.click()}>
-        🖼 صورة
+      <button class="tool" title="إضافة صورة — أو اسحب صورة وأفلتها هنا، أو الصقها بـ Ctrl+V" aria-label="إضافة صورة" on:click={() => imageInput?.click()}>
+        <Icon name="image" size={18} />
       </button>
       {#if selectedShape?.type === "mind"}
-        <button class="tool wide" title="إضافة فرع للعقدة" on:click={addMindChild}>+ فرع</button>
+        <button class="tool wide" title="إضافة فرع للعقدة" on:click={addMindChild}>
+          <Icon name="plus" size={15} /> فرع
+        </button>
       {/if}
     </div>
 
@@ -2156,30 +2212,103 @@
     <span class="divider"></span>
 
     <div class="tool-group">
-      <button class="tool" title="تصغير" on:click={() => zoomBy(1 / 1.15)}>−</button>
+      <button class="tool" title="تصغير" aria-label="تصغير" on:click={() => zoomBy(1 / 1.15)}>
+        <Icon name="wbZoomOut" size={18} />
+      </button>
       <span class="zoom">{displayDigits(Math.round(camera.z * 100))}%</span>
-      <button class="tool" title="تكبير" on:click={() => zoomBy(1.15)}>+</button>
-      <button class="tool" class:on={grid} title="الشبكة" on:click={() => { grid = !grid; scheduleSave(); draw(); }}>▦</button>
+      <button class="tool" title="تكبير" aria-label="تكبير" on:click={() => zoomBy(1.15)}>
+        <Icon name="wbZoomIn" size={18} />
+      </button>
+      <button class="tool" class:on={grid} title="الشبكة" aria-label="الشبكة" on:click={() => { grid = !grid; scheduleSave(); draw(); }}>
+        <Icon name="wbGrid" size={18} />
+      </button>
     </div>
 
     <span class="spacer"></span>
 
-    <div class="tool-group">
-      <span class="save-state" title="يُحفظ كل تعديل تلقائياً على القرص">
-        {#if saving}جارٍ الحفظ…{:else if savedAt}محفوظ تلقائياً{:else}—{/if}
-      </span>
-      <button class="btn small" title="تصدير PNG" on:click={exportPng}>PNG</button>
-      <button class="btn small" title="تصدير PDF" on:click={exportPdf}>PDF</button>
-      <button class="btn small" title="تصدير SVG" on:click={exportSvg}>SVG</button>
-      <button class="btn small" on:click={exportJson}>حفظ JSON</button>
-      <button class="btn small" on:click={() => fileInput?.click()}>فتح JSON</button>
-      <button class="btn small ghost" on:click={clearBoard}>مسح</button>
+    <div class="tools-menu-wrap">
+      <button
+        class="btn small menu-btn"
+        class:on={menuOpen}
+        title="الحفظ والتصدير"
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        on:click={() => (menuOpen = !menuOpen)}
+      >
+        <Icon name="more" size={16} /> الحفظ والتصدير
+        <Icon name="chevronDown" size={14} />
+      </button>
+      {#if menuOpen}
+        <div class="tools-menu" role="menu">
+          <div class="menu-state" title="يُحفظ كل تعديل تلقائياً على القرص">
+            {#if saving}جارٍ الحفظ…{:else if savedAt}محفوظ تلقائياً{:else}—{/if}
+          </div>
+          <div class="menu-grid">
+            <button class="btn small" role="menuitem" title="تصدير PNG" on:click={() => { closeMenus(); exportPng(); }}>PNG</button>
+            <button class="btn small" role="menuitem" title="تصدير PDF" on:click={() => { closeMenus(); exportPdf(); }}>PDF</button>
+            <button class="btn small" role="menuitem" title="تصدير SVG" on:click={() => { closeMenus(); exportSvg(); }}>SVG</button>
+            <button class="btn small" role="menuitem" on:click={() => { closeMenus(); exportJson(); }}>حفظ JSON</button>
+            <button class="btn small" role="menuitem" on:click={() => { closeMenus(); fileInput?.click(); }}>فتح JSON</button>
+          </div>
+          <button class="btn small danger menu-clear" role="menuitem" on:click={() => { closeMenus(); clearBoard(); }}>
+            <Icon name="trash" size={15} /> مسح السبورة
+          </button>
+        </div>
+      {/if}
     </div>
     <input class="hidden-input" type="file" accept=".json" bind:this={fileInput} on:change={importJson} />
     <input class="hidden-input" type="file" accept="image/*" bind:this={imageInput} on:change={pickImage} />
   </div>
 
   <div class="canvas-wrap" bind:this={host}>
+    <div class="palette" role="toolbar" aria-label="أدوات السبورة">
+      {#each visibleTools as [toolName, icon, label] (toolName)}
+        <button
+          class="pal-tool"
+          class:on={tool === toolName}
+          title={label}
+          aria-label={label}
+          aria-pressed={tool === toolName}
+          on:click={() => setTool(toolName)}
+        >
+          <Icon name={icon} size={19} />
+        </button>
+      {/each}
+      <span class="pal-sep"></span>
+      <div class="pal-custom-wrap">
+        <button
+          class="pal-tool"
+          class:on={paletteOpen}
+          title="تخصيص الأدوات"
+          aria-label="تخصيص الأدوات"
+          aria-expanded={paletteOpen}
+          on:click={() => (paletteOpen = !paletteOpen)}
+        >
+          <Icon name="settings" size={18} />
+        </button>
+      </div>
+    </div>
+
+    {#if paletteOpen}
+      <div class="pal-custom" role="dialog" aria-label="تخصيص الأدوات">
+        <div class="pal-custom-head">تخصيص الأدوات</div>
+        <div class="pal-custom-grid">
+          {#each TOOLS as [toolName, icon, label] (toolName)}
+            <label class="pal-check" title={label}>
+              <input
+                type="checkbox"
+                checked={!hiddenTools.includes(toolName)}
+                on:change={() => toggleTool(toolName)}
+              />
+              <Icon name={icon} size={16} />
+              <span>{label.split(" (")[0]}</span>
+            </label>
+          {/each}
+        </div>
+        <button class="btn small" on:click={resetTools}>إظهار كل الأدوات</button>
+      </div>
+    {/if}
+
     <canvas
       bind:this={canvas}
       class:pan={tool === "hand" || spaceHeld}
@@ -2307,6 +2436,9 @@
   }
 
   .tool.wide {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     font-size: 0.76em;
     padding: 0 9px;
   }
@@ -2360,12 +2492,165 @@
     flex: 1;
   }
 
-  .save-state {
+  /* Save/export dropdown in the top bar. */
+  .tools-menu-wrap {
+    position: relative;
+  }
+
+  .menu-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .menu-btn.on {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .tools-menu {
+    position: absolute;
+    top: calc(100% + 8px);
+    inset-inline-end: 0;
+    z-index: 30;
+    min-width: 196px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    background: var(--bg-raised);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45);
+  }
+
+  .menu-state {
     font-size: 0.72em;
     color: var(--text-faint);
-    min-width: 84px;
     text-align: center;
     user-select: none;
+  }
+
+  .menu-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .menu-grid .btn.small {
+    justify-content: center;
+  }
+
+  .menu-clear {
+    justify-content: center;
+  }
+
+  /* Floating vertical tool bar, SVG icons only. */
+  .palette {
+    position: absolute;
+    top: 14px;
+    inset-inline-start: 14px;
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    padding: 5px 4px;
+    max-height: calc(100% - 28px);
+    overflow-y: auto;
+    overflow-x: hidden;
+    background: var(--bg-raised);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  }
+
+  .pal-tool {
+    width: 34px;
+    height: 34px;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    border-radius: 9px;
+    color: var(--text-muted);
+  }
+
+  .pal-tool:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .pal-tool.on {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .pal-sep {
+    width: 22px;
+    height: 1px;
+    flex-shrink: 0;
+    margin: 4px 0;
+    background: var(--border);
+  }
+
+  .pal-custom-wrap {
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .pal-custom {
+    position: absolute;
+    top: 14px;
+    inset-inline-start: 68px;
+    z-index: 5;
+    width: 236px;
+    max-height: 380px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    background: var(--bg-raised);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45);
+  }
+
+  .pal-custom-head {
+    font-size: 0.76em;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .pal-custom-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px 8px;
+  }
+
+  .pal-check {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 0.74em;
+    color: var(--text);
+    padding: 3px 2px;
+    border-radius: 6px;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .pal-check:hover {
+    background: var(--bg-hover);
+  }
+
+  .pal-check input {
+    accent-color: var(--accent);
+    margin: 0;
+  }
+
+  .pal-custom .btn.small {
+    justify-content: center;
   }
 
   .hidden-input {
@@ -2409,7 +2694,10 @@
   .hint {
     position: absolute;
     bottom: 10px;
-    inset-inline-start: 14px;
+    left: 50%;
+    right: auto;
+    inset-inline-start: auto;
+    transform: translateX(-50%);
     max-width: calc(100% - 28px);
     overflow: hidden;
     text-overflow: ellipsis;
