@@ -41,9 +41,24 @@
     imgOrientation: ImageOrientation;
     imgMargin: number;
     imgQuality: number;
+    outDir: string;
   }
 
   const OPTIONS_KEY = "noterust.pdftool.options";
+  const DEFAULTS = {
+    format: "JPEG" as PdfFormat,
+    dpi: 150,
+    quality: 85,
+    maxKb: 0,
+    mode: "folder" as Mode,
+    oneZip: false,
+    section: "pdf2img" as Section,
+    imgPageSize: "a4" as ImagePageSize,
+    imgOrientation: "auto" as ImageOrientation,
+    imgMargin: 0,
+    imgQuality: 85,
+    outDir: "",
+  };
   const PDF_CHUNK = 2 * 1024 * 1024;
   const IMAGE_MIME: Record<string, string> = {
     jpg: "image/jpeg",
@@ -102,6 +117,7 @@
       imgOrientation,
       imgMargin,
       imgQuality,
+      outDir,
     });
   }
 
@@ -129,6 +145,7 @@
         }
         if (typeof saved.imgMargin === "number") imgMargin = saved.imgMargin;
         if (typeof saved.imgQuality === "number") imgQuality = saved.imgQuality;
+        if (typeof saved.outDir === "string") outDir = saved.outDir;
       }
     } catch {
       /* storage is optional */
@@ -159,6 +176,26 @@
     } catch {
       /* storage is optional */
     }
+  }
+
+  /** Puts every PDF option and the saved output folder back to the defaults. */
+  function resetDefaults() {
+    if (busy) return;
+    format = DEFAULTS.format;
+    dpi = DEFAULTS.dpi;
+    quality = DEFAULTS.quality;
+    maxKb = DEFAULTS.maxKb;
+    mode = DEFAULTS.mode;
+    oneZip = DEFAULTS.oneZip;
+    section = DEFAULTS.section;
+    imgPageSize = DEFAULTS.imgPageSize;
+    imgOrientation = DEFAULTS.imgOrientation;
+    imgMargin = DEFAULTS.imgMargin;
+    imgQuality = DEFAULTS.imgQuality;
+    outDir = DEFAULTS.outDir;
+    errors = [];
+    lastTarget = "";
+    toast("تمت إعادة الإعدادات الأصلية");
   }
 
   function message(error: unknown): string {
@@ -588,6 +625,14 @@
         <button class="btn small" disabled={busy || !outDir} on:click={openOut}>
           <Icon name="folder" size={13} /> فتح مكان الحفظ
         </button>
+        <button
+          class="btn small ghost"
+          disabled={busy}
+          on:click={resetDefaults}
+          title="إرجاع كل إعدادات PDF وحفظ مكان الحفظ إلى الوضع الأصلي"
+        >
+          إرجاع الإعدادات الأصلية
+        </button>
       </div>
     </section>
   {:else}
@@ -682,6 +727,14 @@
         <button class="btn small" disabled={busy || !outDir} on:click={openOut}>
           <Icon name="folder" size={13} /> فتح مكان الحفظ
         </button>
+        <button
+          class="btn small ghost"
+          disabled={busy}
+          on:click={resetDefaults}
+          title="إرجاع كل إعدادات PDF وحفظ مكان الحفظ إلى الوضع الأصلي"
+        >
+          إرجاع الإعدادات الأصلية
+        </button>
       </div>
     </section>
   {/if}
@@ -715,7 +768,8 @@
     «PDF إلى صور»: كل صفحة تُعرض عبر محرك PDF المدمج في ويندوز ثم تُرمَّز على جهازك؛ ويمكن
     بدل الصور إنشاء ملف PDF واحد بتسطيح الصفحات كصور JPEG (يُستخدم للدمج أو تقليل الحجم).
     «صور إلى PDF»: صور PNG/JPG/WEBP/BMP/GIF تُرمَّز وتُجمع في ملف PDF واحد بترتيبك.
-    الصور والملفات والأرشيف لا تُكتب فوق أي ملف موجود، بل يأخذ الاسم رقمًا مثل (2).
+    كل الإعدادات ومكان الحفظ يُحفظان تلقائيًا ويبقيان بعد إعادة فتح التطبيق حتى تضغط
+    «إرجاع الإعدادات الأصلية». الصور والملفات والأرشيف لا تُكتب فوق أي ملف موجود، بل يأخذ الاسم رقمًا مثل (2).
   </p>
 </div>
 

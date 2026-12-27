@@ -134,6 +134,9 @@
   /** Disk autosave state, shown in the toolbar. */
   let saving = false;
   let savedAt: number | null = null;
+  let pendingSaves = 0;
+  /** Disk writes run one after another so an older save never lands last. */
+  let saveChain: Promise<void> = Promise.resolve();
 
   const HISTORY_LIMIT = 60;
 
@@ -145,8 +148,10 @@
 
   onMount(() => {
     void (async () => {
-      await restoreBoard();
-      if (shapes.length === 0) {
+      const restored = await restoreBoard();
+      if (!restored) {
+        // First visit only: show the sample board. A board the user cleared
+        // stays empty when they come back.
         seed();
       } else {
         // Keep a durable copy on disk right away (also migrates old boards that
@@ -181,55 +186,79 @@
 
   // ------------------------------------------------------------------ storage
 
-  function applyBoard(raw: string) {
-    const data = JSON.parse(raw) as {
-      shapes?: Shape[];
-      camera?: typeof camera;
-      grid?: boolean;
-      background?: string;
-    };
-    shapes = Array.isArray(data.shapes) ? data.shapes : [];
-    if (data.camera) camera = { ...camera, ...data.camera };
-    grid = data.grid !== false;
-    background = data.background ?? background;
-    seq = shapes.reduce((max, shape) => Math.max(max, shape.id || 0), 0) + 1;
-  }
-
-  function load() {
+  function applyBoard(raw: string): boolean {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) applyBoard(raw);
+      const data = JSON.parse(raw) as {
+        shapes?: Shape[];
+        camera?: typeof camera;
+        grid?: boolean;
+        background?: string;
+      };
+      shapes = Array.isArray(data.shapes) ? data.shapes : [];
+      if (data.camera) camera = { ...camera, ...data.camera };
+      grid = data.grid !== false;
+      background = data.background ?? background;
+      seq = shapes.reduce((max, shape) => Math.max(max, shape.id || 0), 0) + 1;
+      return true;
     } catch {
-      /* ignore corrupt board */
+      return false;
     }
   }
 
-  /** Board lives on disk (auto-saved) with localStorage as a fast local copy. */
-  async function restoreBoard() {
+  /** Write time of a saved board; 0 for payloads without one, -1 for bad data. */
+  function boardTime(raw: string | null): number {
+    if (!raw) return -1;
     try {
-      const raw = await api.loadBoard();
-      if (raw) {
-        applyBoard(raw);
+      const data = JSON.parse(raw) as { at?: number };
+      return typeof data.at === "number" ? data.at : 0;
+    } catch {
+      return -1;
+    }
+  }
+
+  /**
+   * Board lives on disk (auto-saved) with localStorage as a fast local copy.
+   * The newer of the two wins, so a quick tab switch never brings old shapes
+   * back. Returns false only when no saved board exists at all, so an empty
+   * saved board stays empty.
+   */
+  async function restoreBoard(): Promise<boolean> {
+    let disk: string | null = null;
+    try {
+      disk = await api.loadBoard();
+    } catch {
+      disk = null;
+    }
+    let local: string | null = null;
+    try {
+      local = localStorage.getItem(STORAGE_KEY);
+    } catch {
+      local = null;
+    }
+    const candidates = [local, disk]
+      .filter((raw): raw is string => !!raw)
+      .sort((a, b) => boardTime(b) - boardTime(a));
+    for (const raw of candidates) {
+      if (applyBoard(raw)) {
         savedAt = Date.now();
-        return;
+        return true;
       }
-    } catch {
-      /* fall back to the local copy */
     }
-    load();
+    return false;
   }
 
   function persist() {
-    const payload = JSON.stringify({ shapes, camera, grid, background, version });
+    const payload = JSON.stringify({ shapes, camera, grid, background, version, at: Date.now() });
     try {
       localStorage.setItem(STORAGE_KEY, payload);
     } catch {
       /* storage full: keep working in memory */
     }
-    void saveToDisk(payload);
+    saveChain = saveChain.then(() => saveToDisk(payload));
   }
 
   async function saveToDisk(payload: string) {
+    pendingSaves += 1;
     saving = true;
     try {
       await api.saveBoard(payload);
@@ -237,7 +266,8 @@
     } catch (error) {
       store.toast(store.errorMessage(error), "error");
     } finally {
-      saving = false;
+      pendingSaves -= 1;
+      saving = pendingSaves > 0;
     }
   }
 
@@ -1125,6 +1155,7 @@
     const rect = canvas?.getBoundingClientRect();
     camera.x = clientX - (rect?.left ?? 0) - before.x * camera.z;
     camera.y = clientY - (rect?.top ?? 0) - before.y * camera.z;
+    scheduleSave();
     draw();
   }
 
@@ -1445,8 +1476,10 @@
     snapshot();
     shapes = [];
     selection = new Set();
-    scheduleSave();
+    // Save the empty board at once so it never comes back after a tab switch.
+    persist();
     draw();
+    store.toast("تم مسح السبورة (Ctrl+Z للتراجع)");
   }
 
   function contentBox() {
