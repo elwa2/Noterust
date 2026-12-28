@@ -1232,6 +1232,13 @@ function handle(command: string, args: Args): unknown {
     case "pdf_cleanup":
       throw new Error("تحويل PDF متاح في تطبيق سطح المكتب فقط");
 
+    // Image tool ----------------------------------------------------------
+    case "pick_image_folder":
+    case "list_image_folder":
+    case "image_read_file":
+    case "image_save_data":
+      throw new Error("أداة ضغط الصور متاحة في تطبيق سطح المكتب فقط");
+
     default:
       throw new Error(`أمر غير مدعوم في المعاينة: ${command}`);
   }

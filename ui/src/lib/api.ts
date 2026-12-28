@@ -51,6 +51,11 @@ export interface PdfZipItemPayload {
   dir: string;
 }
 
+export interface ImageFolderEntry {
+  path: string;
+  relative: string;
+}
+
 export interface TransactionDraft {
   kind: "income" | "expense";
   amountMinor: number;
@@ -254,4 +259,19 @@ export const api = {
     call<string>("pdf_save_zip_all", { outDir, items }),
   pdfOpenFolder: (path: string) => call<void>("pdf_open_folder", { path }),
   pdfCleanup: (paths: string[]) => call<void>("pdf_cleanup", { paths }).catch(() => {}),
+
+  imagePickFolder: () => call<string | null>("pick_image_folder"),
+  imageListFolder: (dir: string) => call<ImageFolderEntry[]>("list_image_folder", { dir }),
+  imageReadFile: async (path: string): Promise<Uint8Array> => {
+    try {
+      const raw = await invoke<ArrayBuffer | number[] | string>("image_read_file", { path });
+      if (typeof raw === "string") return base64ToBytes(raw);
+      if (Array.isArray(raw)) return new Uint8Array(raw);
+      return new Uint8Array(raw);
+    } catch (error) {
+      throw new Error(typeof error === "string" ? error : String(error));
+    }
+  },
+  imageSaveData: (outDir: string, relDir: string, fileName: string, data: string) =>
+    call<string>("image_save_data", { outDir, relDir, fileName, data }),
 };

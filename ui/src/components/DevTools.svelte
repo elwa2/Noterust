@@ -22,13 +22,15 @@
   } from "../lib/devtools";
   import Icon from "./Icon.svelte";
   import PdfTool from "./PdfTool.svelte";
+  import ImageTool from "./ImageTool.svelte";
 
-  type Tab = "svg" | "jsenc" | "jsmin" | "css" | "pdf";
+  type Tab = "svg" | "jsenc" | "jsmin" | "css" | "pdf" | "images";
 
   const TAB_KEY = "noterust.devtools.tool";
 
   const TOOLS: { id: Tab; label: string; hint: string; icon: string }[] = [
     { id: "pdf", label: "أدوات PDF", hint: "PDF ↔ صور · دمج وضغط", icon: "image" },
+    { id: "images", label: "ضغط الصور", hint: "تحويل · تصغير · صور متعددة", icon: "image" },
     { id: "svg", label: "تشفير SVG", hint: "شعار → CSS / URL", icon: "sparkle" },
     { id: "jsenc", label: "تعمية JS", hint: "تعمية وفك atob", icon: "lock" },
     { id: "jsmin", label: "ضاغط JS", hint: "تقليل حجم الكود", icon: "code" },
@@ -337,6 +339,8 @@
           </div>
         {:else if tab === "pdf"}
           <PdfTool />
+        {:else if tab === "images"}
+          <ImageTool />
         {:else}
           <section class="dt-settings">
             <div class="dt-modes">

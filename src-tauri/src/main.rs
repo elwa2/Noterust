@@ -8,6 +8,7 @@
 
 mod commands;
 mod db_worker;
+mod images;
 mod paths;
 mod pdf;
 #[cfg(windows)]
@@ -468,6 +469,10 @@ fn main() {
             pdf::pdf_save_zip_all,
             pdf::pdf_open_folder,
             pdf::pdf_cleanup,
+            images::pick_image_folder,
+            images::list_image_folder,
+            images::image_read_file,
+            images::image_save_data,
         ])
         .build(tauri::generate_context!());
 
