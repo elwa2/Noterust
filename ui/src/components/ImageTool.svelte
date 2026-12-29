@@ -160,9 +160,9 @@
 
   async function addFolder() {
     try {
-      const dir = await api.pickImageFolder();
+      const dir = await api.imagePickFolder();
       if (!dir) return;
-      const entries = await api.listImageFolder(dir);
+      const entries = await api.imageListFolder(dir);
       if (!entries.length) {
         toast("لم أجد صورًا في هذا المجلد", "error");
         return;
