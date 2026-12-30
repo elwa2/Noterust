@@ -31,6 +31,7 @@
   import { clearDraft, loadDraft, saveDraft } from "../lib/editorDraft";
   import { multiDelete, multiInsert, normalizeCursors } from "../lib/multiCursor";
   import type { MultiCursorResult } from "../lib/multiCursor";
+  import { repairMojibake } from "../lib/mojibake";
   import { previewFrameUrl } from "../lib/preview";
   import { editorCommand } from "../lib/bus";
   import type { EditorCommand } from "../lib/bus";
@@ -381,10 +382,17 @@
       !!draft && draft.savedAt > current.updatedAt && draft.text !== savedText;
     if (draft && !restoreDraft) clearDraft(current.id);
     content = restoreDraft ? draft!.text : savedText;
+    const repaired = repairMojibake(content);
+    const fixedEncoding = repaired !== content;
+    if (fixedEncoding) {
+      content = repaired;
+      store.toast("تم تصحيح ترميز النص إلى العربية");
+    }
     selectedText = "";
-    saveStatus.set(restoreDraft ? "unsaved" : "saved");
-    dirty = restoreDraft;
+    saveStatus.set(restoreDraft || fixedEncoding ? "unsaved" : "saved");
+    dirty = restoreDraft || fixedEncoding;
     resetHistory();
+    if (fixedEncoding) scheduleAutosave();
     if (restoreDraft) {
       // Keep the saved note as the undo baseline behind the restored draft.
       history.reset(savedText);
@@ -2231,7 +2239,16 @@
   function onTextareaInput(event: Event) {
     if (trashed) return;
     clearExtraCursors();
-    content = (event.currentTarget as HTMLTextAreaElement).value;
+    const element = event.currentTarget as HTMLTextAreaElement;
+    const raw = element.value;
+    const value = repairMojibake(raw);
+    if (value !== raw) {
+      // Keep the caret after the repaired text.
+      const caret = Math.max(0, Math.min(value.length, (element.selectionStart ?? raw.length) + value.length - raw.length));
+      element.value = value;
+      element.setSelectionRange(caret, caret);
+    }
+    content = value;
     markDirty(true);
     updateSlash();
     updateWiki();
@@ -3237,7 +3254,7 @@
     }
     const data = event.clipboardData;
     if (!data) return;
-    const text = data.getData("text/plain") ?? "";
+    const text = repairMojibake(data.getData("text/plain") ?? "");
     const html = data.getData("text/html");
     const url = clipboardLink(text, html);
     // No text and no single link: the webview's own rich paste does better.

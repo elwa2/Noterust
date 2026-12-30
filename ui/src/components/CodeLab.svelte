@@ -9,6 +9,7 @@
     languageLabel,
     type LanguageId,
   } from "../lib/code";
+  import { repairMojibake } from "../lib/mojibake";
   import Icon from "./Icon.svelte";
   import DevTools from "./DevTools.svelte";
 
@@ -49,7 +50,7 @@ console.log(greeting("NoteRust"));`;
   onMount(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) code = saved;
+      if (saved) code = repairMojibake(saved);
       const savedTab = localStorage.getItem(TAB_KEY);
       if (savedTab === "editor" || savedTab === "tools") tab = savedTab;
       wrap = localStorage.getItem(WRAP_KEY) === "true";
@@ -119,6 +120,18 @@ console.log(greeting("NoteRust"));`;
         /* storage full — the code stays in memory */
       }
     }, 500);
+  }
+
+  /** Repairs Arabic that arrived with a broken encoding, keeping the caret. */
+  function onInput(event: Event) {
+    const element = event.currentTarget as HTMLTextAreaElement;
+    const raw = element.value;
+    const fixed = repairMojibake(raw);
+    if (fixed === raw) return;
+    const caret = Math.max(0, Math.min(fixed.length, (element.selectionStart ?? raw.length) + fixed.length - raw.length));
+    code = fixed;
+    element.value = fixed;
+    void tick().then(() => element.setSelectionRange(caret, caret));
   }
 
   /** Keeps the highlighted copy and the numbers on the same lines. */
@@ -276,6 +289,7 @@ console.log(greeting("NoteRust"));`;
           aria-label="محرر الكود"
           placeholder="الصق الكود هنا…"
           on:scroll={syncScroll}
+          on:input={onInput}
           on:keydown={onKeydown}
         ></textarea>
       </div>

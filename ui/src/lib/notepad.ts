@@ -1,5 +1,6 @@
 import { derived, get, writable } from "svelte/store";
 import { api } from "./api";
+import { repairMojibake } from "./mojibake";
 import * as store from "./store";
 
 /** One open notepad tab: a scratch pad or a plain text file on disk. */
@@ -84,7 +85,7 @@ function makeScratch(text = "", caret = 0): NotepadTab {
 function normalizeTab(raw: Partial<NotepadTab>): NotepadTab | null {
   if (!raw || typeof raw.id !== "string") return null;
   const path = typeof raw.path === "string" && raw.path.trim() !== "" ? raw.path : null;
-  const text = typeof raw.text === "string" ? raw.text : "";
+  const text = repairMojibake(typeof raw.text === "string" ? raw.text : "");
   return {
     id: raw.id,
     path,
@@ -95,7 +96,7 @@ function normalizeTab(raw: Partial<NotepadTab>): NotepadTab | null {
           ? baseName(path)
           : "مفكرة جديدة",
     text,
-    savedText: typeof raw.savedText === "string" ? raw.savedText : text,
+    savedText: repairMojibake(typeof raw.savedText === "string" ? raw.savedText : text),
     caret: typeof raw.caret === "number" && raw.caret >= 0 ? raw.caret : 0,
     encoding: typeof raw.encoding === "string" ? raw.encoding : "UTF-8",
     lineEnding: typeof raw.lineEnding === "string" ? raw.lineEnding : "CRLF",
@@ -342,8 +343,8 @@ export async function refreshNotepadFiles(): Promise<void> {
         patchTab(tab.id, {
           path: file.path,
           name: file.name,
-          text: file.text,
-          savedText: file.text,
+          text: repairMojibake(file.text),
+          savedText: repairMojibake(file.text),
           encoding: file.encoding || "UTF-8",
           lineEnding: file.lineEnding || "CRLF",
           truncated: file.truncated,
@@ -363,8 +364,8 @@ export async function openNotepadPath(path: string): Promise<boolean> {
     patchTab(id, {
       path: file.path,
       name: file.name,
-      text: file.text,
-      savedText: file.text,
+      text: repairMojibake(file.text),
+      savedText: repairMojibake(file.text),
       encoding: file.encoding || "UTF-8",
       lineEnding: file.lineEnding || "CRLF",
       truncated: file.truncated,
@@ -400,8 +401,8 @@ export async function openNotepadPath(path: string): Promise<boolean> {
       id: newId(),
       path: file.path,
       name: file.name,
-      text: file.text,
-      savedText: file.text,
+      text: repairMojibake(file.text),
+      savedText: repairMojibake(file.text),
       caret: 0,
       encoding: file.encoding || "UTF-8",
       lineEnding: file.lineEnding || "CRLF",

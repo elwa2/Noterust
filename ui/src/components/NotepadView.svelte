@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from "svelte";
   import { displayDigits } from "../lib/format";
+  import { repairMojibake } from "../lib/mojibake";
   import * as notepad from "../lib/notepad";
   import { activeNotepad, notepadTabs } from "../lib/notepad";
   import BackButton from "./BackButton.svelte";
@@ -47,8 +48,15 @@
 
   function onInput() {
     if (!area || !active) return;
-    const value = area.value;
-    const caret = area.selectionStart ?? 0;
+    const raw = area.value;
+    const value = repairMojibake(raw);
+    let caret = area.selectionStart ?? 0;
+    if (value !== raw) {
+      // Keep the caret after the repaired text.
+      caret = Math.max(0, Math.min(value.length, caret + value.length - raw.length));
+      area.value = value;
+      area.setSelectionRange(caret, caret);
+    }
     notepad.updateNotepadTab(active.id, value, caret);
     updatePositionFor(value, caret);
   }

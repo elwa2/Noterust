@@ -3,6 +3,7 @@
   import { toast } from "../lib/store";
   import { api } from "../lib/api";
   import { displayDigits } from "../lib/format";
+  import { repairMojibake } from "../lib/mojibake";
   import { previewFrameUrl } from "../lib/preview";
   import Icon from "./Icon.svelte";
   import BackButton from "./BackButton.svelte";
@@ -55,15 +56,15 @@
       try {
         const saved = await api.loadHtmlLab();
         if (saved !== null) {
-          code = saved;
+          code = repairMojibake(saved);
           savedAt = Date.now();
         } else {
           const local = localStorage.getItem(STORAGE_KEY);
-          if (local) code = local;
+          if (local) code = repairMojibake(local);
         }
       } catch {
         const local = localStorage.getItem(STORAGE_KEY);
-        if (local) code = local;
+        if (local) code = repairMojibake(local);
       }
       ready = true;
       void refreshPreview();
@@ -130,7 +131,16 @@
     void refreshPreview().then(() => toast("تم تشغيل الكود"));
   }
 
-  function onInput() {
+  function onInput(event: Event) {
+    const target = event.currentTarget as HTMLTextAreaElement;
+    const raw = target.value;
+    const fixed = repairMojibake(raw);
+    if (fixed !== raw) {
+      const caret = Math.max(0, Math.min(fixed.length, (target.selectionStart ?? raw.length) + fixed.length - raw.length));
+      code = fixed;
+      target.value = fixed;
+      void Promise.resolve().then(() => target.setSelectionRange(caret, caret));
+    }
     if (!autoRun) return;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
@@ -205,7 +215,7 @@
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      code = String(reader.result ?? "");
+      code = repairMojibake(String(reader.result ?? ""));
       void refreshPreview();
       try {
         localStorage.setItem(STORAGE_KEY, code);
